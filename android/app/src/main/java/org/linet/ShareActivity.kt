@@ -10,6 +10,8 @@ import androidx.core.content.IntentCompat
 
 /** «Поделиться → Отправить на ноутбук»: файлы сервису, текст после подтверждения. */
 class ShareActivity : Activity() {
+    private var dialog: AlertDialog? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uris = when (intent.action) {
@@ -24,11 +26,12 @@ class ShareActivity : Activity() {
         if (intent.action == Intent.ACTION_SEND && uris.isEmpty() && !text.isNullOrEmpty()) {
             // Exported SEND can be invoked explicitly by any app. Require a real
             // user decision before changing the remote clipboard or opening a URL.
-            AlertDialog.Builder(this)
-                .setTitle("Отправить текст на ноутбук?")
-                .setMessage(text.take(500))
+            val url = Handoff.extractUrl(text)
+            val preview = url ?: if (text.length > 500) "${text.take(500)}… (${text.length} симв.)" else text
+            dialog = AlertDialog.Builder(this)
+                .setTitle(if (url != null) "Открыть ссылку на ноутбуке?" else "Отправить текст на ноутбук?")
+                .setMessage(preview)
                 .setPositiveButton("Отправить") { _, _ ->
-                    val url = Handoff.extractUrl(text)
                     if (url != null) {
                         Handoff.send(this, url, intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty())
                     } else {
@@ -52,6 +55,12 @@ class ShareActivity : Activity() {
             }
         }
         finish()
+    }
+
+    override fun onDestroy() {
+        dialog?.dismiss()
+        dialog = null
+        super.onDestroy()
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()

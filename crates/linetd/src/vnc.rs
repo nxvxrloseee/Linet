@@ -40,6 +40,7 @@ pub struct Vnc {
     keys: PathBuf,
     host: String,
     running: Mutex<Option<Running>>,
+    lifecycle: Mutex<()>,
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -49,19 +50,21 @@ impl Vnc {
             keys: data_dir.join("vnc"),
             host,
             running: Mutex::new(None),
+            lifecycle: Mutex::new(()),
             generation: Default::default(),
         })
     }
 
     /// Запускает wayvnc и возвращает ссылку `vnc://` для клиента на телефоне.
     pub async fn start(self: &Arc<Self>, phone: IpAddr, extend: bool, width: u32, height: u32) -> Result<String> {
-        self.stop().await;
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_inner(None).await;
         if crate::unlock::state().await != crate::unlock::LockState::Unlocked {
             bail!("Ryoku: показ экрана запрещён при блокировке или неизвестном состоянии");
         }
         let result = self.start_inner(phone, extend, width, height).await;
         if result.is_err() {
-            self.stop().await;
+            self.stop_inner(None).await;
             if extend { remove_headless().await; }
         }
         result
@@ -109,7 +112,7 @@ impl Vnc {
         *self.running.lock().await = Some(Running { child, extend, generation, config, socket: socket.clone() });
 
         if let Err(e) = wait_listening(SocketAddr::new(local, PORT)).await {
-            self.stop().await;
+            self.stop_inner(None).await;
             return Err(e);
         }
         tracing::info!(%output, extend, "экран ноутбука открыт для телефона");
@@ -126,6 +129,12 @@ impl Vnc {
     pub async fn stop(&self) { self.stop_generation(None).await; }
 
     async fn stop_generation(&self, expected: Option<u64>) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_inner(expected).await;
+    }
+
+    // Caller owns lifecycle until all shared paths and outputs have been cleaned up.
+    async fn stop_inner(&self, expected: Option<u64>) {
         let run = {
             let mut running = self.running.lock().await;
             if expected.is_some_and(|g| !running.as_ref().is_some_and(|r| r.generation == g)) { return; }
@@ -434,6 +443,31 @@ mod tests {
         assert!(vnc.running.lock().await.is_some());
         vnc.stop_generation(Some(2)).await;
         assert!(vnc.running.lock().await.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_in_progress_start_and_finishes_cleanup() {
+        let dir = std::env::temp_dir().join(format!("linet-vnc-lifecycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vnc = super::Vnc::new(&dir, "test".into());
+        let starting = vnc.lifecycle.lock().await;
+        let capture = vnc.clone();
+        let stop = tokio::spawn(async move { capture.stop().await });
+        tokio::task::yield_now().await;
+        assert!(!stop.is_finished());
+        let config = dir.join("config");
+        let socket = dir.join("socket");
+        std::fs::write(&config, "private").unwrap();
+        std::fs::write(&socket, "").unwrap();
+        let child = tokio::process::Command::new("sleep").arg("10").kill_on_drop(true).spawn().unwrap();
+        *vnc.running.lock().await = Some(super::Running {
+            child, extend: false, generation: 1, config: config.clone(), socket: socket.clone(),
+        });
+        drop(starting);
+        stop.await.unwrap();
+        assert!(vnc.running.lock().await.is_none());
+        assert!(!config.exists() && !socket.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

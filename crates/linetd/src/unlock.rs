@@ -1,9 +1,7 @@
 //! Ryoku/qylock lock adapter. No unauthenticated unlock path.
-use std::sync::Arc;
 use std::time::Duration;
 use anyhow::{Result, bail};
 use tokio::process::Command;
-use crate::daemon::Daemon;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockState { Locked, Unlocked, Unknown }
@@ -47,14 +45,8 @@ pub async fn lock() -> Result<()> {
     Ok(())
 }
 
-pub struct Unlocker;
-impl Unlocker {
-    pub fn new(_daemon: Arc<Daemon>) -> Arc<Self> { Arc::new(Self) }
-    pub async fn attempt(&self, _why: &str) -> Result<bool> {
-        bail!("Ryoku/qylock: authenticated unlock телефоном пока не поддерживается; используйте пароль или настроенную PAM-аутентификацию")
-    }
-    // No wake/lid requests: a phone approval is not a qylock/PAM authentication.
-    pub fn watch(self: Arc<Self>) {}
+pub async fn request_unlock() -> Result<bool> {
+    bail!("Ryoku/qylock: authenticated unlock телефоном пока не поддерживается; используйте пароль или настроенную PAM-аутентификацию")
 }
 
 #[cfg(test)]
@@ -71,6 +63,6 @@ mod tests {
     }
     #[tokio::test]
     async fn unsupported_unlock_always_fails() {
-        assert!(Unlocker.attempt("test").await.unwrap_err().to_string().contains("пока не поддерживается"));
+        assert!(request_unlock().await.unwrap_err().to_string().contains("пока не поддерживается"));
     }
 }

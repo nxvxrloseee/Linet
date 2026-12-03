@@ -64,8 +64,16 @@ pub struct Notice<'a> {
 pub struct Notifier {
     proxy: NotificationsProxy<'static>,
     handlers: Arc<Mutex<HashMap<u32, (String, Handler)>>>,
-    /// Сервер разбирает разметку в теле — тогда текст нужно экранировать.
+    bus: zbus::fdo::DBusProxy<'static>,
+    server: Arc<tokio::sync::Mutex<Option<Server>>>,
     generation: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+struct Server {
+    owner: String,
+    proxy: NotificationsProxy<'static>,
+    body_markup: bool,
 }
 
 /// Текст уведомлений приходит от чужих людей (имя и сообщение в мессенджере),
@@ -95,7 +103,10 @@ pub fn neutralize_plain(text: &str) -> String {
 
 impl Notifier {
     pub async fn new(conn: &zbus::Connection) -> zbus::Result<Self> {
-        let proxy = NotificationsProxy::new(conn).await?;
+        let proxy = NotificationsProxy::builder(conn)
+            .cache_properties(zbus::proxy::CacheProperties::No).build().await?;
+        let bus = zbus::fdo::DBusProxy::builder(conn)
+            .cache_properties(zbus::proxy::CacheProperties::No).build().await?;
         let handlers: Arc<Mutex<HashMap<u32, (String, Handler)>>> = Arc::default();
 
         let mut invoked = proxy.receive_action_invoked().await?;
@@ -125,26 +136,52 @@ impl Notifier {
         });
         let generation = Arc::new(AtomicU64::new(0));
         let mut owners = proxy.inner().receive_owner_changed().await?;
-        let h = handlers.clone();
-        let g = generation.clone();
+        let notifier = Self { proxy, handlers, generation, bus, server: Arc::default() };
+        let watcher = notifier.clone();
         tokio::spawn(async move {
             while owners.next().await.is_some() {
-                h.lock().unwrap().clear();
-                g.fetch_add(1, Ordering::AcqRel);
+                // Resolve the current owner: queued signals may describe an older transition.
+                let mut server = watcher.server.lock().await;
+                let _ = watcher.refresh_server(&mut server, false).await;
             }
         });
-        Ok(Self { proxy, handlers, generation })
+        Ok(notifier)
+    }
+
+    async fn refresh_server(&self, server: &mut Option<Server>, activate: bool) -> zbus::Result<()> {
+        let name = "org.freedesktop.Notifications".try_into()?;
+        let owner = match self.bus.get_name_owner(name).await {
+            Ok(owner) => Some(owner),
+            Err(zbus::fdo::Error::NameHasNoOwner(_)) if activate => {
+                self.bus.start_service_by_name("org.freedesktop.Notifications".try_into()?, 0).await?;
+                Some(self.bus.get_name_owner("org.freedesktop.Notifications".try_into()?).await?)
+            }
+            Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let keep = owner.as_ref().map(|o| o.as_str());
+        if server.as_ref().map(|s| s.owner.as_str()) == keep { return Ok(()); }
+        let next = if let Some(owner) = owner {
+            let proxy = NotificationsProxy::builder(self.proxy.inner().connection())
+                .destination(owner.clone())?.cache_properties(zbus::proxy::CacheProperties::No).build().await?;
+            let body_markup = proxy.get_capabilities().await
+                .is_ok_and(|caps| caps.iter().any(|c| c == "body-markup"));
+            Some(Server { owner: owner.to_string(), proxy, body_markup })
+        } else { None };
+        self.handlers.lock().unwrap().retain(|_, (owner, _)|
+            next.as_ref().is_some_and(|s| s.owner == *owner));
+        *server = next;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
 
     pub async fn show(&self, notice: Notice<'_>, handler: Option<Handler>) -> zbus::Result<u32> {
-        let bus = zbus::fdo::DBusProxy::new(self.proxy.inner().connection()).await?;
-        let owner = bus.get_name_owner("org.freedesktop.Notifications".try_into()?).await?;
-        // Bind methods and callbacks to one server generation; reused ids are not interchangeable.
-        let proxy = NotificationsProxy::builder(self.proxy.inner().connection())
-            .destination(owner.clone())?.build().await?;
-        let body_markup = proxy.get_capabilities().await.is_ok_and(|caps| caps.iter().any(|c| c == "body-markup"));
+        let mut current = self.server.lock().await;
+        if current.is_none() { self.refresh_server(&mut current, true).await?; }
+        let server = current.as_ref().expect("activated notification server");
+        let (proxy, owner, body_markup) = (&server.proxy, &server.owner, server.body_markup);
         let actions: Vec<&str> = notice.actions.iter().flat_map(|(k, l)| [*k, *l]).collect();
         let mut hints = HashMap::new();
         if notice.app == "Linet" {
@@ -171,12 +208,10 @@ impl Notifier {
 
     /// Закрыть без вызова обработчика: закрытие инициировали мы, а не пользователь.
     pub async fn close(&self, id: u32) {
-        let owner = self.handlers.lock().unwrap().remove(&id).map(|(owner, _)| owner);
-        if let Some(owner) = owner
-            && let Ok(builder) = NotificationsProxy::builder(self.proxy.inner().connection()).destination(owner)
-            && let Ok(proxy) = builder.build().await
-        {
-            let _ = proxy.close_notification(id).await;
+        let current = self.server.lock().await;
+        self.handlers.lock().unwrap().remove(&id);
+        if let Some(server) = current.as_ref() {
+            let _ = server.proxy.close_notification(id).await;
         }
     }
 }
@@ -246,20 +281,30 @@ mod tests {
 mod lifecycle_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct MockServer;
+    #[derive(Default)]
+    struct MockServer {
+        next_id: AtomicUsize,
+        capabilities: AtomicUsize,
+        closed: AtomicUsize,
+    }
     #[zbus::interface(name="org.freedesktop.Notifications")]
     impl MockServer {
         #[allow(clippy::too_many_arguments)]
         fn notify(&self, _app: &str, _replaces: u32, _icon: &str, _summary: &str, _body: &str,
-            _actions: Vec<String>, _hints: HashMap<String,zbus::zvariant::OwnedValue>, _timeout: i32) -> u32 { 1 }
-        fn get_capabilities(&self) -> Vec<String> { vec!["actions".into(),"body-markup".into()] }
-        fn close_notification(&self, _id: u32) {}
+            _actions: Vec<String>, _hints: HashMap<String,zbus::zvariant::OwnedValue>, _timeout: i32) -> u32 { (self.next_id.fetch_add(1, Ordering::SeqCst) + 1) as u32 }
+        fn get_capabilities(&self) -> Vec<String> {
+            self.capabilities.fetch_add(1, Ordering::SeqCst);
+            vec!["actions".into(),"body-markup".into()]
+        }
+        fn close_notification(&self, _id: u32) { self.closed.fetch_add(1, Ordering::SeqCst); }
+        #[zbus(signal)]
+        async fn notification_closed(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, reason: u32) -> zbus::Result<()>;
         #[zbus(signal)]
         async fn action_invoked(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
     }
     async fn server(bus: &crate::test_bus::Bus) -> zbus::Connection {
         let conn=bus.connect().await;
-        conn.object_server().at("/org/freedesktop/Notifications",MockServer).await.unwrap();
+        conn.object_server().at("/org/freedesktop/Notifications",MockServer::default()).await.unwrap();
         conn.request_name("org.freedesktop.Notifications").await.unwrap(); conn
     }
     fn notice() -> Notice<'static> {
@@ -289,4 +334,60 @@ mod lifecycle_tests {
         assert_eq!(new_actions.load(Ordering::SeqCst),1);
         assert_eq!(old_actions.load(Ordering::SeqCst),0);
     }
+    #[tokio::test]
+    async fn evicted_callbacks_and_notices_without_callbacks_can_still_be_closed() {
+        let bus = crate::test_bus::Bus::new();
+        let conn = bus.connect().await;
+        let server = server(&bus).await;
+        let notifier = Notifier::new(&conn).await.unwrap();
+        for _ in 0..=MAX_HANDLERS {
+            notifier.show(notice(), Some(Box::new(|_| {}))).await.unwrap();
+        }
+        assert!(!notifier.handlers.lock().unwrap().contains_key(&1));
+        notifier.close(1).await;
+        let id = notifier.show(notice(), None).await.unwrap();
+        notifier.close(id).await;
+        let interface = server.object_server().interface::<_, MockServer>("/org/freedesktop/Notifications").await.unwrap();
+        let mock = interface.get().await;
+        assert_eq!(mock.closed.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.capabilities.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn notification_closed_only_accepts_current_owner_and_consumes_callback() {
+        let bus = crate::test_bus::Bus::new();
+        let conn = bus.connect().await;
+        let first = server(&bus).await;
+        let notifier = Notifier::new(&conn).await.unwrap();
+        notifier.show(notice(), Some(Box::new(|_| {}))).await.unwrap();
+        first.release_name("org.freedesktop.Notifications").await.unwrap();
+        let second = server(&bus).await;
+        // Refresh before the owner watcher catches up, then process a delayed transition.
+        {
+            let mut current = notifier.server.lock().await;
+            notifier.refresh_server(&mut current, false).await.unwrap();
+        }
+        let closed = Arc::new(AtomicUsize::new(0));
+        let count = closed.clone();
+        notifier.show(notice(), Some(Box::new(move |event| {
+            if let NoticeEvent::Closed(CLOSED_BY_USER) = event {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }))).await.unwrap();
+        {
+            let mut current = notifier.server.lock().await;
+            notifier.refresh_server(&mut current, false).await.unwrap();
+        }
+        assert!(notifier.handlers.lock().unwrap().contains_key(&1));
+        let old = first.object_server().interface::<_, MockServer>("/org/freedesktop/Notifications").await.unwrap();
+        MockServer::notification_closed(old.signal_emitter(), 1, CLOSED_BY_USER).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        assert!(notifier.handlers.lock().unwrap().contains_key(&1));
+        let new = second.object_server().interface::<_, MockServer>("/org/freedesktop/Notifications").await.unwrap();
+        MockServer::notification_closed(new.signal_emitter(), 1, CLOSED_BY_USER).await.unwrap();
+        crate::test_bus::eventually(|| closed.load(Ordering::SeqCst) == 1).await;
+        assert!(!notifier.handlers.lock().unwrap().contains_key(&1));
+    }
+
 }

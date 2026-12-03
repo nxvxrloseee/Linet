@@ -171,11 +171,7 @@ async fn run() -> Result<()> {
     if !args.no_autolock {
         autolock::spawn(daemon.clone());
     }
-    let unlocker = unlock::Unlocker::new(daemon.clone());
-    if !args.no_unlock {
-        unlocker.clone().watch();
-    }
-    let _dbus = dbus::serve(daemon.clone(), unlocker, updates_rx).await.context("D-Bus: демон уже запущен?")?;
+    let _dbus = dbus::serve(daemon.clone(), updates_rx).await.context("D-Bus: демон уже запущен?")?;
     let mdns = if args.no_mdns {
         None
     } else {
