@@ -60,12 +60,12 @@ impl Vnc {
         let _lifecycle = self.lifecycle.lock().await;
         self.stop_inner(None).await;
         if crate::unlock::state().await != crate::unlock::LockState::Unlocked {
-            bail!("Ryoku: показ экрана запрещён при блокировке или неизвестном состоянии");
+            bail!("показ экрана запрещён при блокировке или неизвестном состоянии сеанса");
         }
         let result = self.start_inner(phone, extend, width, height).await;
         if result.is_err() {
             self.stop_inner(None).await;
-            if extend { remove_headless().await; }
+            if extend && is_hyprland() { remove_headless().await; }
         }
         result
     }
@@ -75,30 +75,43 @@ impl Vnc {
         let local = local_ip_towards(phone)?;
         let password = random_password()?;
 
+        let hyprland = is_hyprland();
+        if extend && !hyprland {
+            bail!("виртуальный второй монитор поддерживается только в Hyprland");
+        }
         let output = if extend {
             create_headless(width, height).await?;
-            HEADLESS.to_string()
+            Some(HEADLESS.to_string())
+        } else if hyprland {
+            Some(focused_monitor().await?)
         } else {
-            focused_monitor().await?
+            None
         };
 
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let config = runtime.join("linet-wayvnc.cfg");
         let socket = runtime.join("linet-wayvncctl");
-        let body = format!(
+        let mut body = format!(
             "address={local}\nport={PORT}\nenable_auth=true\nusername=linet\npassword={password}\n\
              private_key_file={k}/tls_key.pem\ncertificate_file={k}/tls_cert.pem\nrsa_private_key_file={k}/rsa_key.pem\n",
             k = self.keys.display()
         );
         let xkb_dir = self.keys.join("xkb");
-        let body = body + &keyboard_config(&xkb_dir).await;
+        if hyprland {
+            body += &keyboard_config(&xkb_dir).await;
+        }
         linet_core::store::write_private(&config, body.as_bytes())?;
 
-        let child = Command::new("wayvnc")
+        let mut cmd = Command::new("wayvnc");
+        if hyprland {
             // Отсюда libxkbcommon берёт нашу раскладку «linet».
-            .env("XKB_CONFIG_EXTRA_PATH", &xkb_dir)
-            .arg(format!("--config={}", config.display()))
-            .arg(format!("--output={output}"))
+            cmd.env("XKB_CONFIG_EXTRA_PATH", &xkb_dir);
+        }
+        cmd.arg(format!("--config={}", config.display()));
+        if let Some(output) = &output {
+            cmd.arg(format!("--output={output}"));
+        }
+        let child = cmd
             .arg(format!("--socket={}", socket.display()))
             // Курсор не вшиваем в картинку (--render-cursor): его рисует клиент,
             // и он двигается сразу, не дожидаясь кадра от ноутбука.
@@ -107,7 +120,7 @@ impl Vnc {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .context("нужен wayvnc: sudo pacman -S wayvnc")?;
+            .context("нужен wayvnc")?;
         let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         *self.running.lock().await = Some(Running { child, extend, generation, config, socket: socket.clone() });
 
@@ -115,7 +128,7 @@ impl Vnc {
             self.stop_inner(None).await;
             return Err(e);
         }
-        tracing::info!(%output, extend, "экран ноутбука открыт для телефона");
+        tracing::info!(output = output.as_deref().unwrap_or("default"), extend, "экран ноутбука открыт для телефона");
         self.clone().watch(socket, generation);
         self.clone().guard(generation);
 
@@ -142,7 +155,7 @@ impl Vnc {
         };
         let Some(mut run) = run else { return };
         let _ = run.child.kill().await;
-        if run.extend {
+        if run.extend && is_hyprland() {
             remove_headless().await;
         }
         let _ = tokio::fs::remove_file(run.config).await;
@@ -365,6 +378,14 @@ fn urlencode(s: &str) -> String {
         .collect()
 }
 
+fn is_hyprland() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+}
+
+fn eval_succeeded(exit_ok: bool, stdout: &[u8]) -> bool {
+    exit_ok && std::str::from_utf8(stdout).unwrap_or("").trim() == "ok"
+}
+
 async fn focused_monitor() -> Result<String> {
     let out = Command::new("hyprctl").args(["monitors", "-j"]).output().await?;
     let monitors: serde_json::Value = serde_json::from_slice(&out.stdout)?;
@@ -386,11 +407,15 @@ async fn create_headless(width: u32, height: u32) -> Result<()> {
     // Всегда альбомный: настольные приложения под узкий портретный экран не рассчитаны.
     let (w, h) = (width.max(height).clamp(640, 3840), width.min(height).clamp(360, 2160));
     let scale = pick_scale(w, h);
-    // Lua-конфиг Hyprland: настройка монитора через eval, а не keyword.
+    // Lua-конфиг Hyprland использует eval; стандартный hyprland.conf — keyword monitor.
     let lua = format!(
         r#"hl.monitor({{ output = "{HEADLESS}", mode = "{w}x{h}@60", position = "auto-right", scale = {scale} }})"#
     );
-    Command::new("hyprctl").args(["eval", &lua]).output().await?;
+    let eval = Command::new("hyprctl").args(["eval", &lua]).output().await?;
+    if !eval_succeeded(eval.status.success(), &eval.stdout) {
+        let spec = format!("{HEADLESS},{w}x{h}@60,auto-right,{scale}");
+        Command::new("hyprctl").args(["keyword", "monitor", &spec]).output().await?;
+    }
     // Hyprland применяет режим не мгновенно. Если запустить wayvnc раньше, он
     // захватит монитор ещё в размере по умолчанию, и картинка выйдет обрезанной.
     for _ in 0..30 {
@@ -469,6 +494,13 @@ mod tests {
         assert!(vnc.running.lock().await.is_none());
         assert!(!config.exists() && !socket.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hyprctl_eval_requires_explicit_ok_stdout() {
+        assert!(super::eval_succeeded(true, b"ok\n"));
+        assert!(!super::eval_succeeded(true, b"unknown request\n"));
+        assert!(!super::eval_succeeded(false, b"ok\n"));
     }
 
     #[test]

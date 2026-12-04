@@ -258,13 +258,27 @@ enum Kind {
     AppUpdate,
 }
 
-/// Окно выбора файлов (zenity). Пустой список — отмена.
+/// Окно выбора файлов (zenity → kdialog). Пустой список — отмена.
 fn pick_files() -> Result<Vec<std::path::PathBuf>> {
-    let out = std::process::Command::new("zenity")
-        .args(["--file-selection", "--multiple", "--separator=\n", "--title=Отправить на телефон"])
-        .output()
-        .context("нужен zenity для выбора файлов")?;
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(Into::into).collect())
+    let attempts: [(&str, &[&str]); 2] = [
+        ("zenity", &["--file-selection", "--multiple", "--separator=\n", "--title=Отправить на телефон"]),
+        ("kdialog", &["--multiple", "--separate-output", "--title", "Отправить на телефон", "--getopenfilename", "."]),
+    ];
+    for (cmd, args) in attempts {
+        match std::process::Command::new(cmd).args(args).output() {
+            Ok(out) if !out.status.success() => return Ok(Vec::new()),
+            Ok(out) => {
+                return Ok(String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(Into::into)
+                    .collect());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("выбор файлов ({cmd})")),
+        }
+    }
+    bail!("нужен zenity или kdialog для выбора файлов")
 }
 
 /// Итог отправки уведомлением: когда запускали из трея или файлового менеджера, терминала нет.

@@ -216,13 +216,15 @@ impl Notifier {
     }
 }
 
-/// Спросить у пользователя строку (fuzzel → rofi → zenity). `None` — отмена.
+/// Спросить у пользователя строку (fuzzel → rofi → wofi → zenity → kdialog). `None` — отмена.
 pub async fn prompt(title: &str) -> Option<String> {
     use tokio::process::Command;
-    let attempts: [(&str, Vec<String>); 3] = [
+    let attempts: [(&str, Vec<String>); 5] = [
         ("fuzzel", vec!["--dmenu".into(), format!("--prompt-only={title} ")]),
         ("rofi", vec!["-dmenu".into(), "-p".into(), title.into(), "-l".into(), "0".into()]),
+        ("wofi", vec!["--dmenu".into(), "--prompt".into(), title.into()]),
         ("zenity", vec!["--entry".into(), "--title=Linet".into(), format!("--text={title}")]),
+        ("kdialog", vec!["--title".into(), "Linet".into(), "--inputbox".into(), title.into()]),
     ];
     for (cmd, args) in attempts {
         let out = match Command::new(cmd).args(&args).stdin(std::process::Stdio::null()).output().await {
@@ -239,7 +241,7 @@ pub async fn prompt(title: &str) -> Option<String> {
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         return (out.status.success() && !text.is_empty()).then_some(text);
     }
-    tracing::warn!("нет fuzzel, rofi или zenity для ввода ответа");
+    tracing::warn!("нет fuzzel, rofi, wofi, zenity или kdialog для ввода ответа");
     None
 }
 
