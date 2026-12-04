@@ -215,6 +215,50 @@ impl Daemon {
         !self.sessions.lock().unwrap().is_empty()
     }
 
+    /// Физические LAN- и VPN/overlay-адреса сервера в виде `ip:port`.
+    pub fn advertised_addrs(&self) -> (Vec<String>, Vec<String>) {
+        let (lan, overlay) = local_interface_addrs(self.port);
+        (
+            lan.into_iter().map(|a| a.to_string()).collect(),
+            overlay.into_iter().map(|a| a.to_string()).collect(),
+        )
+    }
+
+    fn server_hello(&self) -> Hello {
+        let (addrs, overlay_addrs) = self.advertised_addrs();
+        let mut h = self.hello.clone();
+        h.addrs = addrs;
+        h.overlay_addrs = overlay_addrs;
+        h
+    }
+
+    /// Идёт ли сеанс через физическую локальную сеть (не через Tailscale / WireGuard).
+    pub fn is_lan_session(&self, session: &Session) -> bool {
+        let remote = session.connection().remote_address().ip();
+        let local = session
+            .connection()
+            .local_ip()
+            .or_else(|| crate::vnc::local_ip_towards(remote).ok());
+        is_lan_session_for(remote, local, &overlay_iface_ips())
+    }
+
+    /// Есть ли хотя бы один активный сеанс в физической локальной сети.
+    pub fn has_lan_session(&self) -> bool {
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        if sessions.is_empty() {
+            return false;
+        }
+        let overlay_ips = overlay_iface_ips();
+        sessions.iter().any(|s| {
+            let remote = s.connection().remote_address().ip();
+            let local = s
+                .connection()
+                .local_ip()
+                .or_else(|| crate::vnc::local_ip_towards(remote).ok());
+            is_lan_session_for(remote, local, &overlay_ips)
+        })
+    }
+
     /// Отправить сообщение всем подключённым устройствам.
     pub async fn broadcast(&self, msg: Message) {
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
@@ -259,7 +303,8 @@ impl Daemon {
 
     /// Открывает окно сопряжения и возвращает URI для QR-кода.
     pub fn start_pairing(&self) -> Result<String> {
-        let addrs = local_addrs(self.port);
+        let (mut addrs, overlay) = local_interface_addrs(self.port);
+        addrs.extend(overlay);
         if addrs.is_empty() {
             bail!("нет сетевых адресов: ноутбук не подключён к сети?");
         }
@@ -422,7 +467,7 @@ impl Daemon {
         match first.body {
             Message::PairRequest { hello, proof } => {
                 let reply = match self.try_pair(fp, &hello, &proof).await {
-                    Ok(()) => Message::PairAccept(self.hello.clone()),
+                    Ok(()) => Message::PairAccept(self.server_hello()),
                     Err(e) => {
                         tracing::warn!(name = %hello.name, "сопряжение отклонено: {e:#}");
                         Message::PairReject { reason: e.to_string() }
@@ -433,7 +478,7 @@ impl Daemon {
                 Ok(())
             }
             Message::Hello(hello) if self.store.lock().unwrap().contains(&fp) => {
-                let reply = Envelope { id: 0, reply_to: Some(first.id), body: Message::Hello(self.hello.clone()) };
+                let reply = Envelope { id: 0, reply_to: Some(first.id), body: Message::Hello(self.server_hello()) };
                 frame::write(&mut tx, &reply).await?;
                 self.run_session(conn, tx, rx, fp, hello).await
             }
@@ -611,20 +656,126 @@ impl ClientPolicy for Policy {
     }
 }
 
-/// Адреса, по которым телефон может достучаться до ноутбука.
-fn local_addrs(port: u16) -> Vec<SocketAddr> {
-    // VPN, туннели и контейнерные мосты телефону недоступны.
-    const VIRTUAL: &[&str] = &["docker", "br-", "veth", "virbr", "vnet", "tun", "tap", "wg", "tailscale", "zt"];
-    let Ok(ifaces) = if_addrs::get_if_addrs() else { return Vec::new() };
-    let mut addrs: Vec<SocketAddr> = ifaces
+const IGNORED_VIRTUAL: &[&str] = &["docker", "br-", "veth", "virbr", "vnet", "tun", "tap", "zt"];
+
+fn is_overlay_iface(name: &str) -> bool {
+    name.starts_with("tailscale") || name.starts_with("wg")
+}
+
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+fn partition_ifaces<'a>(
+    ifaces: impl IntoIterator<Item = (&'a str, IpAddr)>,
+    port: u16,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let mut lan = Vec::new();
+    let mut overlay = Vec::new();
+    for (name, ip) in ifaces {
+        let IpAddr::V4(v4) = ip else { continue };
+        if v4.is_loopback() || v4.is_link_local() {
+            continue;
+        }
+        let sa = SocketAddr::new(IpAddr::V4(v4), port);
+        if is_overlay_iface(name) || linet_core::is_cgnat(IpAddr::V4(v4)) {
+            overlay.push(sa);
+        } else if !IGNORED_VIRTUAL.iter().any(|v| name.contains(v)) {
+            lan.push(sa);
+        }
+    }
+    lan.sort();
+    lan.dedup();
+    overlay.sort();
+    overlay.dedup();
+    (lan, overlay)
+}
+
+/// Разделяет доступные IPv4-адреса ноутбука на физические LAN и оверлейные (`tailscale*`, `wg*`).
+fn local_interface_addrs(port: u16) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else { return (Vec::new(), Vec::new()) };
+    let pairs: Vec<(String, IpAddr)> = ifaces
         .into_iter()
-        .filter(|i| !i.is_loopback() && !VIRTUAL.iter().any(|v| i.name.contains(v)))
-        .filter_map(|i| match i.ip() {
-            IpAddr::V4(v4) if !v4.is_link_local() => Some(SocketAddr::new(IpAddr::V4(v4), port)),
-            _ => None,
+        .filter(|i| !i.is_loopback())
+        .map(|i| {
+            let ip = i.ip();
+            (i.name, ip)
         })
         .collect();
-    addrs.sort();
-    addrs.dedup();
-    addrs
+    partition_ifaces(pairs.iter().map(|(n, ip)| (n.as_str(), *ip)), port)
+}
+
+fn overlay_iface_ips() -> Vec<IpAddr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else { return Vec::new() };
+    ifaces
+        .into_iter()
+        .filter(|i| {
+            !i.is_loopback()
+                && (is_overlay_iface(&i.name)
+                    || linet_core::is_cgnat(i.ip())
+                    || crate::autolock::is_tailscale_ula(i.ip()))
+        })
+        .map(|i| unmap_ip(i.ip()))
+        .collect()
+}
+
+fn is_lan_session_for(remote: IpAddr, local: Option<IpAddr>, overlay_ips: &[IpAddr]) -> bool {
+    let remote = unmap_ip(remote);
+    crate::autolock::is_local_lan_ip(remote)
+        && local.map(unmap_ip).is_some_and(|lip| !overlay_ips.contains(&lip))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_ifaces_routes_rfc1918_wg_to_overlay_and_skips_docker() {
+        let sample = [
+            ("lo", "127.0.0.1".parse().unwrap()),
+            ("wlan0", "192.168.1.10".parse().unwrap()),
+            ("tailscale0", "100.101.102.103".parse().unwrap()),
+            ("wg0", "10.8.0.1".parse().unwrap()),
+            ("eth0", "100.64.1.5".parse().unwrap()),
+            ("docker0", "172.17.0.1".parse().unwrap()),
+            ("tun0", "10.9.0.2".parse().unwrap()),
+            ("wlan0", "169.254.1.2".parse().unwrap()),
+        ];
+        let (lan, overlay) = partition_ifaces(sample, 47321);
+        assert_eq!(lan, vec!["192.168.1.10:47321".parse().unwrap()]);
+        assert_eq!(
+            overlay,
+            vec![
+                "10.8.0.1:47321".parse().unwrap(),
+                "100.64.1.5:47321".parse().unwrap(),
+                "100.101.102.103:47321".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_via_overlay_ip_is_not_lan_session() {
+        let overlay_ips = vec!["10.8.0.1".parse().unwrap(), "100.101.102.103".parse().unwrap()];
+        // Self-hosted WireGuard on 10.8.0.0/24 must NOT count as physical LAN
+        assert!(!is_lan_session_for(
+            "::ffff:10.8.0.2".parse().unwrap(),
+            Some("10.8.0.1".parse().unwrap()),
+            &overlay_ips,
+        ));
+        // Tailscale CGNAT must NOT count as physical LAN
+        assert!(!is_lan_session_for(
+            "100.101.102.104".parse().unwrap(),
+            Some("100.101.102.103".parse().unwrap()),
+            &overlay_ips,
+        ));
+        // Home Wi-Fi session while WG/Tailscale interfaces are up DOES count as LAN
+        assert!(is_lan_session_for(
+            "::ffff:192.168.1.25".parse().unwrap(),
+            Some("192.168.1.10".parse().unwrap()),
+            &overlay_ips,
+        ));
+    }
 }

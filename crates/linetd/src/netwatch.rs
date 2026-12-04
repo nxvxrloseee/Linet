@@ -67,6 +67,7 @@ pub struct NetWatch {
     gateway: Option<Ipv4Addr>,
     gateway_since: Instant,
     last_hint: Option<Instant>,
+    last_advertised: (Vec<String>, Vec<String>),
 }
 
 impl NetWatch {
@@ -76,6 +77,7 @@ impl NetWatch {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let last_advertised = daemon.advertised_addrs();
         Self {
             daemon,
             port,
@@ -86,6 +88,7 @@ impl NetWatch {
             gateway: None,
             gateway_since: Instant::now(),
             last_hint: None,
+            last_advertised,
         }
     }
 
@@ -106,20 +109,34 @@ impl NetWatch {
                     self.check_trust(nm.as_ref()).await;
                 }
                 n = n.wrapping_add(1);
+                self.maybe_broadcast_addrs().await;
                 self.maybe_hint().await;
             }
         });
     }
 
-    /// Запоминает текущие сети как доверенные, если телефон подключён, и включает
-    /// или выключает mDNS.
+    async fn maybe_broadcast_addrs(&mut self) {
+        let current = self.daemon.advertised_addrs();
+        if current != self.last_advertised {
+            self.last_advertised = current.clone();
+            if self.daemon.connected() {
+                let (addrs, overlay_addrs) = current;
+                self.daemon
+                    .broadcast(linet_core::Message::PeerAddrs { addrs, overlay_addrs })
+                    .await;
+            }
+        }
+    }
+
+    /// Запоминает текущие сети как доверенные, если телефон подключён по локальной сети,
+    /// и включает или выключает mDNS.
     async fn check_trust(&mut self, nm: Option<&zbus::Connection>) {
         let active = match nm {
             Some(conn) => physical_connections(conn).await.map_err(|e| tracing::debug!("NM: {e}")).ok(),
             None => None,
         };
         if let Some(active) = &active
-            && self.daemon.connected()
+            && self.daemon.has_lan_session()
         {
             let mut changed = false;
             for (uuid, name) in active {

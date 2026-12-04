@@ -353,7 +353,11 @@ fn write_combined_layout(xkb_dir: &Path) -> std::io::Result<()> {
 }
 
 /// Адрес ноутбука на интерфейсе, через который виден телефон.
-fn local_ip_towards(phone: IpAddr) -> Result<IpAddr> {
+pub(crate) fn local_ip_towards(phone: IpAddr) -> Result<IpAddr> {
+    let phone = match phone {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
     let socket = std::net::UdpSocket::bind(match phone {
         IpAddr::V4(_) => SocketAddr::from(([0u8; 4], 0)),
         IpAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),

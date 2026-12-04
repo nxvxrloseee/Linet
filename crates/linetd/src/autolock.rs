@@ -15,7 +15,14 @@ use crate::unlock;
 const IDLE_AFTER: Duration = Duration::from_secs(60);
 const PROBE_EVERY: Duration = Duration::from_secs(20);
 
+pub fn is_tailscale_ula(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0])
+}
+
 pub fn is_local_lan_ip(ip: IpAddr) -> bool {
+    if linet_core::is_cgnat(ip) || is_tailscale_ula(ip) {
+        return false;
+    }
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
@@ -35,7 +42,7 @@ pub fn spawn(daemon: Arc<Daemon>) {
             }
             let Some(phone) = daemon
                 .phone_session()
-                .filter(|s| is_local_lan_ip(s.connection().remote_address().ip()))
+                .filter(|s| daemon.is_lan_session(s))
                 .map(|s| s.peer())
             else {
                 // Отошёл без телефона в локальной сети — блокировать не из-за чего.
@@ -55,7 +62,7 @@ pub fn spawn(daemon: Arc<Daemon>) {
                     break;
                 }
                 let alive = match daemon.session_of(&phone) {
-                    Some(s) if is_local_lan_ip(s.connection().remote_address().ip()) => {
+                    Some(s) if daemon.is_lan_session(&s) => {
                         s.ping().await.is_ok()
                     }
                     _ => false,
@@ -96,6 +103,8 @@ mod tests {
             "100.64.0.1",
             "100.101.102.103",
             "::ffff:100.90.1.2",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12::5",
             "172.32.0.1",
             "127.0.0.1",
             "::1",
