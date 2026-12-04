@@ -2,6 +2,7 @@
 # Собирает linet-ffi под Android и генерирует Kotlin-биндинги.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[[ -d "$HOME/.cargo/bin" ]] && export PATH="$HOME/.cargo/bin:$PATH"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/$(ls "$HOME/Android/Sdk/ndk" | sort -V | tail -1)}"
 PROFILE="${PROFILE:-release}"
 TARGETS="${TARGETS:-arm64-v8a}"

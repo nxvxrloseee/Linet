@@ -55,6 +55,17 @@ struct Args {
     no_vnc: bool,
 }
 
+fn server_caps(no_vnc: bool) -> Vec<String> {
+    let mut caps: Vec<String> = ["ping", "files", "notifications", "clipboard", "handoff"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    if !no_vnc {
+        caps.push("vnc".into());
+    }
+    caps
+}
+
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
@@ -138,7 +149,7 @@ async fn run() -> Result<()> {
         name: name.clone(),
         kind: DeviceKind::Laptop,
         proto: linet_core::PROTO_VERSION,
-        caps: vec!["ping".into(), "files".into(), "notifications".into(), "clipboard".into(), "handoff".into(), "vnc".into()],
+        caps: server_caps(args.no_vnc),
     };
     let id = identity.fingerprint().device_id();
     let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -197,3 +208,12 @@ async fn daemon_shutdown(daemon: &Arc<Daemon>) { daemon.stop_vnc().await; }
 
 #[cfg(test)]
 mod test_bus;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn server_caps_omits_vnc_when_disabled() {
+        assert!(super::server_caps(false).iter().any(|c| c == "vnc"));
+        assert!(!super::server_caps(true).iter().any(|c| c == "vnc"));
+    }
+}
