@@ -20,6 +20,9 @@ pub struct PeerRecord {
     /// DER-сертификат в hex: нужен клиенту, чтобы проверять подписанные подсказки адреса.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<String>,
+    /// Объявленные возможности пира из последнего `Hello`.
+    #[serde(default)]
+    pub caps: Vec<String>,
 }
 
 impl PeerRecord {
@@ -131,5 +134,12 @@ mod security_tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
         assert_eq!(std::fs::read(&path).unwrap(), b"updated");
         assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn legacy_peer_json_without_caps_deserializes_to_empty_caps() {
+        let raw = r#"[{"fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","name":"pc","kind":"laptop","addrs":[],"paired_at":1}]"#;
+        let peers: Vec<PeerRecord> = serde_json::from_str(raw).unwrap();
+        assert!(peers[0].caps.is_empty());
     }
 }

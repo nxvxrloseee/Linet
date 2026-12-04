@@ -159,6 +159,7 @@ impl Client {
             addrs,
             paired_at: now_unix(),
             cert: crate::tls::peer_cert(&conn).map(|c| hex::encode(c.as_ref())),
+            caps: hello.caps,
         };
         self.store.lock().unwrap().upsert(record.clone())?;
         self.kick();
@@ -239,10 +240,12 @@ impl Client {
             bail!("ожидался Hello, пришло {:?}", reply.body);
         };
         let cert = crate::tls::peer_cert(&conn).map(|c| hex::encode(c.as_ref()));
-        if addrs.first() != Some(&addr) || peer.cert != cert {
+        if addrs.first() != Some(&addr) || peer.cert != cert || peer.caps != server_hello.caps {
+            let caps = server_hello.caps.clone();
             self.store.lock().unwrap().update(&peer.fingerprint, |p| {
                 promote(&mut p.addrs, addr);
                 p.cert = cert;
+                p.caps = caps;
             })?;
         }
         Ok(Session::spawn(conn, tx, rx, peer.fingerprint, server_hello, 1))
@@ -262,7 +265,8 @@ impl Client {
                     backoff = BACKOFF_MIN;
                     reported_down = false;
                     *self.session.lock().unwrap() = Some(session.clone());
-                    let _ = events.send(ClientEvent::Connected(peer.clone())).await;
+                    let connected_peer = self.paired().unwrap_or_else(|| peer.clone());
+                    let _ = events.send(ClientEvent::Connected(connected_peer)).await;
                     while let Some(inbound) = rx.recv().await {
                         if let Some(env) = self.transfers.handle(&session, inbound) {
                             let _ = events.send(ClientEvent::Message(env)).await;

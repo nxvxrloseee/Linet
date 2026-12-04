@@ -464,6 +464,7 @@ impl Daemon {
             addrs: Vec::new(),
             paired_at: now_unix(),
             cert: None,
+            caps: hello.caps.clone(),
         })?;
         tracing::info!(name = %hello.name, id = %fp.device_id(), "новое устройство сопряжено");
         self.notify_changed();
@@ -515,6 +516,7 @@ impl Daemon {
             p.name = hello.name.clone();
             p.kind = hello.kind;
             p.addrs = vec![remote.to_string()];
+            p.caps = hello.caps.clone();
         })?;
         let (session, mut events) = Session::spawn(conn, tx, rx, fp, hello, 2);
         if let Some(old) = self.sessions.lock().unwrap().insert(fp, session.clone()) {

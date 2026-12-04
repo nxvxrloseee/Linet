@@ -36,11 +36,17 @@ pub struct PeerInfo {
     pub id: String,
     pub name: String,
     pub kind: String,
+    pub caps: Vec<String>,
 }
 
 impl From<&PeerRecord> for PeerInfo {
     fn from(p: &PeerRecord) -> Self {
-        Self { id: p.id(), name: p.name.clone(), kind: p.kind.as_str().into() }
+        Self {
+            id: p.id(),
+            name: p.name.clone(),
+            kind: p.kind.as_str().into(),
+            caps: p.caps.clone(),
+        }
     }
 }
 

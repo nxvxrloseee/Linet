@@ -95,9 +95,19 @@ private fun LinetTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = colors, content = content)
 }
 
+internal fun shouldShowUnlockCard(caps: List<String>): Boolean = "unlock" in caps
+
+internal fun shouldShowLaptopScreenCard(connected: Boolean, caps: List<String>): Boolean =
+    connected && (caps.isEmpty() || "vnc" in caps)
+
 @Composable
 private fun Screen() {
     val status by Linet.status.collectAsStateWithLifecycle()
+    val peerCaps = when (val s = status) {
+        is Status.Connected -> s.peer.caps
+        is Status.Offline -> s.peer.caps
+        Status.NotPaired -> emptyList()
+    }
     Column(
         Modifier.safeDrawingPadding().padding(16.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -110,8 +120,8 @@ private fun Screen() {
         }
         UpdateCard()
         if (status !is Status.NotPaired) NotificationsCard()
-        if (status is Status.Connected) LaptopScreenCard()
-        if (status !is Status.NotPaired) UnlockCard()
+        if (shouldShowLaptopScreenCard(status is Status.Connected, peerCaps)) LaptopScreenCard()
+        if (shouldShowUnlockCard(peerCaps)) UnlockCard()
         PowerCard()
     }
 }
