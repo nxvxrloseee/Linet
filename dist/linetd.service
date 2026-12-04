@@ -1,7 +1,7 @@
 [Unit]
 Description=Linet — связь с Android-телефоном
 After=graphical-session.target
-PartOf=graphical-session.target ryoku-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=dbus
@@ -16,4 +16,4 @@ TimeoutStopSec=8
 KillMode=control-group
 
 [Install]
-WantedBy=@SESSION_TARGET@
+WantedBy=graphical-session.target

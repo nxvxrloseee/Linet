@@ -17,14 +17,15 @@ with tempfile.TemporaryDirectory(prefix='linet install ') as temp:
         (binaries / name).write_text('#!/bin/sh\nexit 0\n')
         (home / '.cargo/bin' / name).write_text('old')
     for _ in range(2):
-        installer.install(prefix, config, data, home, binaries, 'ryoku-session.target')
+        installer.install(prefix, config, data, home, binaries)
     for name in ['linetd', 'linetctl', 'linet-nmh']:
         assert (home / '.cargo/bin' / name).resolve() == prefix / 'bin' / name
     manifest = json.loads((config / 'chromium/NativeMessagingHosts/org.linet.json').read_text())
     assert manifest['path'] == str(prefix / 'bin/linet-nmh')
     unit = (config / 'systemd/user/linetd.service').read_text()
     assert '@' not in unit
-    assert 'WantedBy=ryoku-session.target' in unit
+    assert 'PartOf=graphical-session.target\n' in unit
+    assert 'WantedBy=graphical-session.target\n' in unit
     assert str(prefix / 'bin/linetd') in unit
     desktop = (data / 'applications/linet-send.desktop').read_text()
     assert 'Exec="' + str(prefix / 'bin/linetctl') + '" send --notify %F' in desktop

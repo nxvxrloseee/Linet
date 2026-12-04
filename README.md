@@ -1,50 +1,38 @@
 # Linet
 
-Связь Android-смартфона и Linux-ноутбука в духе экосистемы Apple. Как устроено — в
+Связь Android-смартфона и Linux-компьютера в духе экосистемы Apple. Как устроено — в
 [docs/DESIGN.md](docs/DESIGN.md).
 
-- файлы в обе стороны, с докачкой после обрыва;
-- уведомления телефона на ноутбуке: кнопки, ответ, смахивание; фильтр по приложениям;
+- файлы в обе стороны, с проверкой SHA-256 и докачкой после обрыва;
+- уведомления телефона на компьютере: кнопки, ответ, смахивание; фильтр по приложениям;
 - общий буфер обмена: текст и картинки;
 - Handoff: страница из браузера на телефон и обратно;
-- автоблокировка, когда телефон ушёл; разблокировка телефоном для qylock — отдельный этап;
-- экран телефона на ноутбуке (scrcpy) и экран ноутбука или второй монитор на телефоне (wayvnc);
-- заряд телефона в трее, обновление приложения по сети.
+- экран телефона на компьютере (`scrcpy`) и экран компьютера на телефоне (`wayvnc`, в Hyprland — также режим второго монитора);
+- опциональная автоблокировка (`--autolock`), заряд телефона в трее и JSON-поток состояния для любых панелей, обновление приложения по сети.
 
 ## Состав
 
 | Путь | Что это |
 |---|---|
-| `crates/linet-core` | Протокол, криптография, транспорт. Общий для ноутбука и телефона |
-| `crates/linetd` | Демон на ноутбуке, D-Bus API `org.linet.Daemon` |
+| `crates/linet-core` | Протокол, криптография, транспорт. Общий для Linux и Android |
+| `crates/linetd` | Демон на Linux, D-Bus API `org.linet.Daemon` |
 | `crates/linetctl` | CLI; `linet-nmh` — host для браузерного расширения |
 | `crates/linet-ffi` | Обёртка ядра для Android (uniffi) |
 | `crates/linet-sim` | Симулятор телефона для проверок |
 | `android/` | Android-приложение (Kotlin, Compose) |
 | `extension/` | Расширение для Firefox/Chromium |
 
-## Ноутбук
+## Linux
 
-Нужны: `wl-clipboard`, `fuzzel`, `zenity`, `scrcpy`, `wayvnc`, `android-tools`.
+Зависимости по используемым функциям: `wl-clipboard` (буфер Wayland), `fuzzel`/`rofi`/`wofi`/`zenity`/`kdialog` (диалоги ввода и выбора файлов), `scrcpy` + `android-tools` (экран телефона), `wayvnc` + `openssl` (экран компьютера).
 
 ```sh
 python3 scripts/install-user.py
-# Только Ryoku: собственные правила scrcpy и исключение виртуального output из UI
-python3 scripts/setup-ryoku.py
-bash scripts/install-ryoku-plugin.sh
 ```
 
-Единый путь программ — `~/.local/bin`. Установщик обновляет systemd unit,
-ярлыки, Nautilus и native messaging; старые `~/.cargo/bin/linet*` становятся
-ссылками. На Ryoku демон запускается через `ryoku-session.target` после передачи
-Wayland-окружения. Его трей и уведомления восстанавливаются после смены сервера
-оболочки. Данные и сопряжения не мигрируются и не сбрасываются.
-Логи: `journalctl --user -u linetd -f`.
+Единый путь программ — `~/.local/bin`. Установщик обновляет пользовательский unit `linetd.service` (`WantedBy=graphical-session.target`), ярлыки, сценарий Nautilus и манифесты native messaging; старые пути в `~/.cargo/bin/linet*` становятся ссылками. Трей (`StatusNotifierItem`) и уведомления восстанавливаются при перезапуске панели/оболочки без перезапуска демона. Данные и сопряжения не сбрасываются. Логи: `journalctl --user -u linetd -f`.
 
-Подробности, JSON API, установка плагина и адресный откат — в
-[docs/RYOKU.md](docs/RYOKU.md). Исходник плагина: `~/Documents/ryoku-plugins/linet`;
-в QS Bar Settings → Community доступен Linet. Правила firewall не меняются
-установщиком: локальной связи нужны UDP 47321, UDP 5353 (mDNS), TCP 5910 (VNC).
+Состояние блокировки определяется через `org.freedesktop.login1` (`/org/freedesktop/login1/session/auto`) и типовые Wayland-локеры (`hyprlock`, `swaylock`, `waylock`, `gtklock`), либо переопределяется переменными `LINET_LOCK_STATUS_CMD` и `LINET_LOCK_CMD` в drop-in сервиса. Интеграция с оболочкой Ryoku (виджет QS Bar, drop-in и правила окон) вынесена в отдельный репозиторий `linet-ryoku`. Правила firewall установщиком не меняются: локальной связи нужны UDP 47321, UDP 5353 (mDNS), TCP 5910 (VNC).
 
 ```sh
 linetctl pair                 # QR-код для телефона, затем «Сопрячь» в уведомлении
@@ -54,8 +42,8 @@ linetctl screen [--pick-app]  # экран телефона или прилож�
 linetctl open <url>           # открыть страницу на телефоне
 linetctl update-phone         # обновить приложение на телефоне
 linetctl stats                # подключения, трафик, память, разряд телефона
-linetctl lock-status          # Ryoku: состояние/capabilities блокировки (JSON)
-linetctl watch                # события состояния/батареи/передач, NDJSON
+linetctl lock-status          # состояние и возможности адаптера блокировки (JSON)
+linetctl watch                # поток событий состояния/батареи/передач (NDJSON)
 ```
 
 ## Телефон
@@ -73,8 +61,7 @@ cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk ./gradlew assembleRelease
 adb shell pm grant org.linet android.permission.WRITE_SECURE_SETTINGS   # экран телефона по Wi-Fi
 ```
 
-На Xiaomi: в приложении «Снять ограничение» (батарея), «Автозапуск», «Контроль
-активности → Нет ограничений», закрепить Linet в недавних. Для экрана ноутбука нужен AVNC.
+На Xiaomi: в приложении «Снять ограничение» (батарея), «Автозапуск», «Контроль активности → Нет ограничений», закрепить Linet в недавних. Для экрана компьютера нужен AVNC.
 
 Подпись APK: ключ в `~/.config/linet/` (`signing.properties` + `.jks`) — держать в бэкапе.
 
@@ -93,11 +80,12 @@ Chromium: `chrome://extensions` → режим разработчика → «З
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+python3 scripts/test-install.py
 (cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk ./gradlew testDebugUnitTest)
 ```
 
-Полная сквозная проверка (нужны окружение Hyprland и wayvnc):
+Полная сквозная проверка без телефона:
 
 ```sh
-scripts/e2e.sh     # сквозная проверка без телефона, перед каждым обновлением
+LINET_E2E_SKIP_VNC=1 bash scripts/e2e.sh
 ```

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotent desktop installation. No data/identity migrations or desktop store edits."""
+"""Idempotent desktop installation for Linux user sessions."""
 import argparse
 import json
 import os
@@ -11,7 +11,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def install(prefix, config, data, home, binaries, target):
+def install(prefix, config, data, home, binaries):
     bindir = prefix / 'bin'
     bindir.mkdir(parents=True, exist_ok=True)
     for name in ('linetd', 'linetctl', 'linet-nmh'):
@@ -31,7 +31,6 @@ def install(prefix, config, data, home, binaries, target):
     unit = unit.replace('@LINETD@', json.dumps(str(bindir / 'linetd')).replace('%', '%%'))
     unit = unit.replace('Environment=PATH=@BINDIR@:/usr/local/sbin:/usr/local/bin:/usr/bin',
                         'Environment=' + json.dumps('PATH=' + str(bindir) + ':/usr/local/sbin:/usr/local/bin:/usr/bin').replace('%', '%%'))
-    unit = unit.replace('@SESSION_TARGET@', target)
     units = config / 'systemd/user'
     units.mkdir(parents=True, exist_ok=True)
     (units / 'linetd.service').write_text(unit)
@@ -82,16 +81,14 @@ def main():
     home = Path.home()
     config = Path(os.environ.get('XDG_CONFIG_HOME', str(home / '.config')))
     data = Path(os.environ.get('XDG_DATA_HOME', str(home / '.local/share')))
-    ryoku = subprocess.run(['systemctl', '--user', 'cat', 'ryoku-session.target'], capture_output=True).returncode == 0
-    target = 'ryoku-session.target' if ryoku else 'graphical-session.target'
-    install(args.prefix, config, data, home, ROOT / 'target/release', target)
+    install(args.prefix, config, data, home, ROOT / 'target/release')
     if shutil.which('update-desktop-database'):
         subprocess.run(['update-desktop-database', str(data / 'applications')], check=True)
     if not args.no_service:
         subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True)
         subprocess.run(['systemctl', '--user', 'enable', 'linetd.service'], check=True)
         subprocess.run(['systemctl', '--user', 'restart', 'linetd.service'], check=True)
-    print('Installed Linet in', args.prefix / 'bin', '; session target:', target)
+    print('Installed Linet in', args.prefix / 'bin')
 
 
 if __name__ == '__main__':
