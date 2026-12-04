@@ -100,7 +100,10 @@ async fn main() -> Result<()> {
     match args.cmd {
         Cmd::Snapshot => return status::once(&daemon).await,
         Cmd::Watch => return status::watch(&daemon).await,
-        Cmd::LockStatus => { println!("{}", daemon.lock_status().await?); return Ok(()); },
+        Cmd::LockStatus => {
+            println!("{}", daemon.lock_status().await.context("linetd не отвечает — он запущен?")?);
+            return Ok(());
+        }
         _ => {},
     }
     daemon.info().await.context("linetd не отвечает — он запущен?")?;
