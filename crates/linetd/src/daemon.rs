@@ -462,6 +462,7 @@ impl Daemon {
             name: hello.name.clone(),
             kind: hello.kind,
             addrs: Vec::new(),
+            overlay_addrs: Vec::new(),
             paired_at: now_unix(),
             cert: None,
             caps: hello.caps.clone(),

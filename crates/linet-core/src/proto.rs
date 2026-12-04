@@ -41,6 +41,12 @@ pub struct Hello {
     /// Поддерживаемые фичи: "ping", "files", "notifications", ...
     #[serde(default)]
     pub caps: Vec<String>,
+    /// Физические IPv4-адреса локальной сети (`ip:port`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<String>,
+    /// Адреса оверлейных интерфейсов (`tailscale*`, `wg*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_addrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +143,13 @@ pub enum Message {
     VncStop,
     /// Получатель проверил SHA-256 и сохранил файл (None), либо сообщает ошибку.
     FileResult { id: u64, error: Option<String> },
+    /// Обновлённый список LAN- и VPN/overlay-адресов сервера.
+    PeerAddrs {
+        #[serde(default)]
+        addrs: Vec<String>,
+        #[serde(default)]
+        overlay_addrs: Vec<String>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -179,6 +192,8 @@ mod tests {
                 kind: DeviceKind::Laptop,
                 proto: 1,
                 caps: vec!["ping".into()],
+                addrs: vec![],
+                overlay_addrs: vec![],
             }),
         };
         let back = decode(&encode(&env).unwrap()).unwrap();
@@ -219,5 +234,31 @@ mod tests {
             let body = decode(&bytes).unwrap().body;
             assert!(matches!(body, Message::FileOffer { sha256: None, .. } | Message::FileAccept { sha256: None, .. }));
         }
+    }
+
+    #[test]
+    fn hello_and_peer_addrs_preserve_wire_compatibility() {
+        let legacy = serde_json::json!({
+            "id": 1,
+            "body": {"t": "hello", "c": {"name": "pc", "kind": "laptop", "proto": 1}}
+        });
+        let mut buf = Vec::new();
+        ciborium::into_writer(&legacy, &mut buf).unwrap();
+        let Message::Hello(h) = decode(&buf).unwrap().body else { panic!("expected Hello") };
+        assert!(h.addrs.is_empty() && h.overlay_addrs.is_empty());
+
+        let env = Envelope {
+            id: 2,
+            reply_to: None,
+            body: Message::PeerAddrs {
+                addrs: vec!["192.168.1.10:47321".into()],
+                overlay_addrs: vec!["100.101.102.103:47321".into()],
+            },
+        };
+        let Message::PeerAddrs { addrs, overlay_addrs } = decode(&encode(&env).unwrap()).unwrap().body else {
+            panic!("expected PeerAddrs");
+        };
+        assert_eq!(addrs, vec!["192.168.1.10:47321"]);
+        assert_eq!(overlay_addrs, vec!["100.101.102.103:47321"]);
     }
 }

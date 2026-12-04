@@ -57,6 +57,8 @@ async fn main() -> Result<()> {
         kind: DeviceKind::Phone,
         proto: linet_core::PROTO_VERSION,
         caps: vec!["ping".into()],
+        addrs: vec![],
+        overlay_addrs: vec![],
     };
     let transfers = Transfers::new(
         args.dir.join("inbox"),

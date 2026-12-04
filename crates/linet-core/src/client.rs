@@ -157,6 +157,7 @@ impl Client {
             name: hello.name,
             kind: hello.kind,
             addrs,
+            overlay_addrs: hello.overlay_addrs,
             paired_at: now_unix(),
             cert: crate::tls::peer_cert(&conn).map(|c| hex::encode(c.as_ref())),
             caps: hello.caps,
@@ -355,6 +356,7 @@ mod tests {
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(move |u| { let _ = tx.send(u); }));
         let client = Client::new(dir.path(), Hello {
             name: "phone".into(), kind: DeviceKind::Phone, proto: crate::PROTO_VERSION, caps: vec![],
+            addrs: vec![], overlay_addrs: vec![],
         }, transfers).unwrap();
         *client.session.lock().unwrap() = Some(link.sender.clone());
         let receiver = link.receiver.clone();
@@ -392,6 +394,7 @@ mod tests {
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(move |u| { let _ = tx.send(u); }));
         let client = Client::new(dir.path(), Hello {
             name: "phone".into(), kind: DeviceKind::Phone, proto: crate::PROTO_VERSION, caps: vec![],
+            addrs: vec![], overlay_addrs: vec![],
         }, transfers).unwrap();
         let path = dir.path().join("send.bin");
         std::fs::write(&path, b"data").unwrap();

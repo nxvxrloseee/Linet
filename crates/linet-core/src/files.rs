@@ -105,6 +105,12 @@ impl Transfers {
         &self.inbox
     }
 
+    /// Есть ли активная входящая или исходящая передача файла прямо сейчас.
+    pub fn has_active(&self) -> bool {
+        self.pending.lock().unwrap().values().any(|o| o.active)
+            || !self.results.lock().unwrap().is_empty()
+    }
+
     /// Забирает входящее, если оно про файлы; остальные сообщения возвращает.
     pub fn handle(self: &Arc<Self>, session: &Arc<Session>, inbound: crate::Inbound) -> Option<Envelope> {
         match inbound {
@@ -553,6 +559,18 @@ mod tests {
         std::fs::write(&part, b"new").unwrap();
         assert_eq!(persist(&part, &dir, "b").unwrap(), dir.join("b"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn has_active_tracks_outgoing_and_incoming_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers = Transfers::new(dir.path().to_path_buf(), 1024, Arc::new(|_| {}));
+        assert!(!transfers.has_active());
+        let (tx, _rx) = oneshot::channel();
+        transfers.results.lock().unwrap().insert((1, 42), tx);
+        assert!(transfers.has_active());
+        transfers.results.lock().unwrap().clear();
+        assert!(!transfers.has_active());
     }
 }
 

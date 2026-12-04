@@ -150,6 +150,8 @@ async fn run() -> Result<()> {
         kind: DeviceKind::Laptop,
         proto: linet_core::PROTO_VERSION,
         caps: server_caps(args.no_vnc),
+        addrs: vec![],
+        overlay_addrs: vec![],
     };
     let id = identity.fingerprint().device_id();
     let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();

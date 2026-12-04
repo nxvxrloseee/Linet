@@ -60,6 +60,8 @@ impl TestLink {
             kind: DeviceKind::Phone,
             proto: crate::PROTO_VERSION,
             caps: vec![],
+            addrs: vec![],
+            overlay_addrs: vec![],
         };
         let (sender, sender_events) = Session::spawn(
             client_conn,

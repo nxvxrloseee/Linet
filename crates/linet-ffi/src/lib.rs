@@ -214,6 +214,8 @@ impl LinetClient {
             kind: DeviceKind::Phone,
             proto: linet_core::PROTO_VERSION,
             caps: vec!["ping".into(), "files".into(), "notifications".into(), "clipboard".into(), "handoff".into(), "unlock".into(), "vnc".into()],
+            addrs: vec![],
+            overlay_addrs: vec![],
         };
         let progress = listener.clone();
         // Файл сначала ложится в приватный каталог, потом копируется в «Загрузки»: нужен двойной запас места.

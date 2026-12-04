@@ -16,7 +16,7 @@ pub mod transport;
 pub use identity::{Fingerprint, Identity};
 pub use proto::{DeviceKind, Envelope, Hello, Message, Notification, NotificationButton};
 pub use session::{Inbound, Session};
-pub use store::{PeerRecord, PeerStore};
+pub use store::{PeerRecord, PeerStore, is_cgnat};
 
 /// UDP-порт демона по умолчанию.
 pub const DEFAULT_PORT: u16 = 47321;
