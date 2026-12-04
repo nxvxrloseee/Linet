@@ -43,11 +43,12 @@ struct Args {
     /// Не синхронизировать буфер обмена
     #[arg(long)]
     no_clipboard: bool,
-    /// Не разблокировать экран телефоном
+    /// Блокировать экран при уходе телефона из локальной сети
     #[arg(long)]
+    autolock: bool,
+    #[arg(long, hide = true)]
     no_unlock: bool,
-    /// Не блокировать экран, когда телефон уходит
-    #[arg(long)]
+    #[arg(long, hide = true)]
     no_autolock: bool,
     /// Не показывать экран ноутбука на телефоне (wayvnc)
     #[arg(long)]
@@ -168,7 +169,7 @@ async fn run() -> Result<()> {
         .with_context(|| format!("не удалось занять UDP-порт {}", args.port))?;
     tracing::info!(%id, %name, port = args.port, "linetd запущен");
 
-    if !args.no_autolock {
+    if args.autolock && !args.no_autolock {
         autolock::spawn(daemon.clone());
     }
     let _dbus = dbus::serve(daemon.clone(), updates_rx).await.context("D-Bus: демон уже запущен?")?;
