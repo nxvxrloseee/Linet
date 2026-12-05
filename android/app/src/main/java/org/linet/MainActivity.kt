@@ -100,6 +100,12 @@ internal fun shouldShowUnlockCard(caps: List<String>): Boolean = "unlock" in cap
 internal fun shouldShowLaptopScreenCard(connected: Boolean, caps: List<String>): Boolean =
     connected && (caps.isEmpty() || "vnc" in caps)
 
+internal fun peerStatusLabel(connected: Boolean, viaVpn: Boolean): String = when {
+    !connected -> "○ Не в сети"
+    viaVpn -> "● Подключено · VPN"
+    else -> "● Подключено · LAN"
+}
+
 @Composable
 private fun Screen() {
     val status by Linet.status.collectAsStateWithLifecycle()
@@ -115,8 +121,8 @@ private fun Screen() {
         Text("Linet", style = MaterialTheme.typography.headlineMedium)
         when (val s = status) {
             Status.NotPaired -> PairCard()
-            is Status.Offline -> PeerCard(s.peer.name, connected = false, detail = s.reason)
-            is Status.Connected -> PeerCard(s.peer.name, connected = true, detail = null)
+            is Status.Offline -> PeerCard(s.peer.name, connected = false, viaVpn = false, detail = s.reason)
+            is Status.Connected -> PeerCard(s.peer.name, connected = true, viaVpn = s.viaVpn, detail = null)
         }
         UpdateCard()
         if (status !is Status.NotPaired) NotificationsCard()
@@ -180,10 +186,13 @@ private fun PairCard() {
 }
 
 @Composable
-private fun PeerCard(name: String, connected: Boolean, detail: String?) {
+private fun PeerCard(name: String, connected: Boolean, viaVpn: Boolean = false, detail: String?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var info by remember { mutableStateOf<String?>(null) }
+    var showAddrInput by remember { mutableStateOf(false) }
+    var manualAddr by remember { mutableStateOf("") }
+    var savingAddr by remember { mutableStateOf(false) }
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         LinetService.sendFiles(context, uris)
     }
@@ -191,11 +200,14 @@ private fun PeerCard(name: String, connected: Boolean, detail: String?) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium)
-            Text(if (connected) "● Подключено" else "○ Не в сети")
+            Text(peerStatusLabel(connected, viaVpn))
             if (!connected && detail != null) {
                 Text(detail, style = MaterialTheme.typography.bodySmall)
             }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (connected) {
                     Button(onClick = { pickFiles.launch(arrayOf("*/*")) }) { Text("Файл") }
                     OutlinedButton(onClick = { ClipboardSync.sendCurrent(context as android.app.Activity) }) {
@@ -209,6 +221,9 @@ private fun PeerCard(name: String, connected: Boolean, detail: String?) {
                     }) { Text("Ping") }
                 } else {
                     Button(onClick = { Linet.client(context).kick() }) { Text("Подключиться") }
+                    OutlinedButton(onClick = { showAddrInput = !showAddrInput }) {
+                        Text("Указать адрес (Tailscale / IP)")
+                    }
                 }
                 OutlinedButton(onClick = {
                     scope.launch {
@@ -216,6 +231,33 @@ private fun PeerCard(name: String, connected: Boolean, detail: String?) {
                         LinetService.stop(context)
                     }
                 }) { Text("Отвязать") }
+            }
+            if (!connected && showAddrInput) {
+                OutlinedTextField(
+                    value = manualAddr,
+                    onValueChange = { manualAddr = it },
+                    label = { Text("100.x.y.z или имя в Tailscale") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    enabled = !savingAddr && manualAddr.isNotBlank(),
+                    onClick = {
+                        savingAddr = true
+                        info = null
+                        scope.launch {
+                            info = io { Linet.client(context).addAddress(manualAddr) }.fold(
+                                {
+                                    showAddrInput = false
+                                    manualAddr = ""
+                                    "Адрес сохранён, подключаюсь…"
+                                },
+                                { it.message },
+                            )
+                            savingAddr = false
+                        }
+                    },
+                ) { Text(if (savingAddr) "Проверка…" else "Сохранить") }
             }
             info?.let { Text(it) }
         }

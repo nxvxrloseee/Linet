@@ -52,7 +52,7 @@ impl From<&PeerRecord> for PeerInfo {
 
 #[derive(uniffi::Enum)]
 pub enum ConnState {
-    Connected { peer: PeerInfo },
+    Connected { peer: PeerInfo, via_vpn: bool },
     Disconnected { reason: String },
     Unpaired,
 }
@@ -228,7 +228,9 @@ impl LinetClient {
         rt.spawn(async move {
             while let Some(ev) = rx.recv().await {
                 let state = match ev {
-                    ClientEvent::Connected { peer, .. } => ConnState::Connected { peer: (&peer).into() },
+                    ClientEvent::Connected { peer, via_vpn } => {
+                        ConnState::Connected { peer: (&peer).into(), via_vpn }
+                    }
                     ClientEvent::Disconnected(reason) => ConnState::Disconnected { reason },
                     ClientEvent::Unpaired => ConnState::Unpaired,
                     ClientEvent::Message(env) => {
@@ -279,15 +281,23 @@ impl LinetClient {
         Ok(self.client.unpair()?)
     }
 
-    /// Попробовать подключиться прямо сейчас (появилась сеть, включился экран).
+    /// Ручное переподключение (кнопка в UI, отправка файла): один раз пробует все сохранённые адреса.
     pub fn kick(&self) {
-        self.client.kick();
+        self.client.kick_manual();
     }
 
-    /// Адрес ноутбука, найденный через NSD (mDNS), например "192.168.1.5:47321".
+    /// Сообщить об изменении доступности Wi-Fi/Ethernet (`lan_available`) и VPN (`vpn_available`).
+    pub fn network_changed(&self, lan_available: bool, vpn_available: bool) {
+        let client = self.client.clone();
+        self.rt.spawn(async move {
+            client.on_network_changed(lan_available, vpn_available).await;
+        });
+    }
+
+    /// Адрес ноутбука (из NSD или ручного ввода: `100.x.y.z`, `ip:port`, имя хоста MagicDNS).
     pub fn add_address(&self, addr: String) -> Result<()> {
-        let addr = addr.parse().map_err(|e| LinetError::Failed(format!("{addr}: {e}")))?;
-        Ok(self.client.add_address(addr)?)
+        self.rt.block_on(self.client.add_address_str(&addr))?;
+        Ok(())
     }
 
     /// Отправляет файл по открытому дескриптору (владение переходит к Rust).

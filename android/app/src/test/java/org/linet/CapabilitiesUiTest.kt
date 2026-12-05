@@ -18,4 +18,12 @@ class CapabilitiesUiTest {
         assertTrue(shouldShowLaptopScreenCard(true, listOf("files", "vnc")))
         assertFalse(shouldShowLaptopScreenCard(true, listOf("files", "ping")))
     }
+
+    @Test
+    fun peerStatusLabelDistinguishesLanVpnAndOffline() {
+        assertEquals("○ Не в сети", peerStatusLabel(connected = false, viaVpn = false))
+        assertEquals("○ Не в сети", peerStatusLabel(connected = false, viaVpn = true))
+        assertEquals("● Подключено · LAN", peerStatusLabel(connected = true, viaVpn = false))
+        assertEquals("● Подключено · VPN", peerStatusLabel(connected = true, viaVpn = true))
+    }
 }

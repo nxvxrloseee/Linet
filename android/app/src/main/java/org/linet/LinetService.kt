@@ -47,14 +47,24 @@ class LinetService : Service() {
     private lateinit var connectivity: ConnectivityManager
     private var discovery: Discovery? = null
     private val sending = Mutex()
+    private val netLock = Any()
+    private val lanNetworks = HashSet<Network>()
+    private val vpnNetworks = HashSet<Network>()
+    private var callbacksRegistered = false
 
-    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = reconnect()
+    private val lanCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = updateNetwork(lan = true, network = network, available = true)
+        override fun onLost(network: Network) = updateNetwork(lan = true, network = network, available = false)
+    }
+
+    private val vpnCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = updateNetwork(lan = false, network = network, available = true)
+        override fun onLost(network: Network) = updateNetwork(lan = false, network = network, available = false)
     }
 
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (Linet.status.value is Status.Offline) reconnect()
+            if (Linet.status.value is Status.Offline && hasAnyTransport()) onTransportsChanged()
         }
     }
 
@@ -97,19 +107,45 @@ class LinetService : Service() {
         }
 
         connectivity = getSystemService(ConnectivityManager::class.java)
-        val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
-        connectivity.registerNetworkCallback(wifi, wifiCallback)
+        discovery = Discovery(this)
+        synchronized(netLock) {
+            @Suppress("DEPRECATION")
+            for (net in connectivity.allNetworks) {
+                val caps = connectivity.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) {
+                    lanNetworks.add(net)
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnNetworks.add(net)
+                }
+            }
+        }
+        val lanReq = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        val vpnReq = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        connectivity.registerNetworkCallback(lanReq, lanCallback)
+        connectivity.registerNetworkCallback(vpnReq, vpnCallback)
         ContextCompat.registerReceiver(
             this, screenOn, IntentFilter(Intent.ACTION_SCREEN_ON), ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        discovery = Discovery(this)
         // BATTERY_CHANGED рассылает сама система; липкий интент сразу даёт текущий заряд.
         ContextCompat.registerReceiver(
             this, batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        callbacksRegistered = true
+        onTransportsChanged()
 
         scope.launch {
-            Linet.status.distinctUntilChanged { a, b -> a::class == b::class }.collect { status ->
+            Linet.status.distinctUntilChanged { a, b ->
+                a::class == b::class && (a as? Status.Connected)?.viaVpn == (b as? Status.Connected)?.viaVpn
+            }.collect { status ->
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(status))
                 if (status is Status.Connected) {
                     discovery?.stop()
@@ -119,12 +155,34 @@ class LinetService : Service() {
         }
     }
 
-    private fun reconnect() {
+    private fun updateNetwork(lan: Boolean, network: Network, available: Boolean) {
+        val changed = synchronized(netLock) {
+            val set = if (lan) lanNetworks else vpnNetworks
+            if (available) set.add(network) else set.remove(network)
+        }
+        if (changed) onTransportsChanged()
+    }
+
+    private fun hasAnyTransport(): Boolean = synchronized(netLock) {
+        lanNetworks.isNotEmpty() || vpnNetworks.isNotEmpty()
+    }
+
+    private fun onTransportsChanged() {
+        val (lan, vpn) = synchronized(netLock) {
+            lanNetworks.isNotEmpty() to vpnNetworks.isNotEmpty()
+        }
         val client = Linet.client(this)
-        if (client.isConnected()) return
-        client.kick()
-        val peer = client.paired() ?: return
-        discovery?.findOnce(peer.id) { addr -> client.addAddress(addr) }
+        client.networkChanged(lan, vpn)
+        scope.launch {
+            if (!lan) {
+                discovery?.stop()
+            } else if (!client.isConnected()) {
+                val peer = client.paired() ?: return@launch
+                discovery?.findOnce(peer.id) { addr ->
+                    runCatching { client.addAddress(addr) }
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -175,8 +233,9 @@ class LinetService : Service() {
     override fun onDestroy() {
         scope.cancel()
         discovery?.stop()
-        if (::connectivity.isInitialized) {
-            connectivity.unregisterNetworkCallback(wifiCallback)
+        if (callbacksRegistered) {
+            connectivity.unregisterNetworkCallback(lanCallback)
+            connectivity.unregisterNetworkCallback(vpnCallback)
             unregisterReceiver(screenOn)
             unregisterReceiver(batteryReceiver)
         }
@@ -195,7 +254,11 @@ class LinetService : Service() {
 
     private fun notification(status: Status): Notification {
         val text = when (status) {
-            is Status.Connected -> "Подключено к ${status.peer.name}"
+            is Status.Connected -> if (status.viaVpn) {
+                "Подключено к ${status.peer.name} · VPN"
+            } else {
+                "Подключено к ${status.peer.name}"
+            }
             is Status.Offline -> "${status.peer.name} не в сети"
             Status.NotPaired -> "Нет сопряжённых устройств"
         }

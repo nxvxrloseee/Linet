@@ -16,7 +16,7 @@ import java.io.File
 sealed interface Status {
     data object NotPaired : Status
     data class Offline(val peer: PeerInfo, val reason: String?) : Status
-    data class Connected(val peer: PeerInfo) : Status
+    data class Connected(val peer: PeerInfo, val viaVpn: Boolean) : Status
 }
 
 /** Единственный клиент на процесс. Живёт, пока жив процесс; сервис лишь не даёт процессу умереть. */
@@ -50,7 +50,7 @@ object Linet {
         override fun onState(state: ConnState) {
             Log.i(TAG, "state: $state")
             _status.value = when (state) {
-                is ConnState.Connected -> Status.Connected(state.peer)
+                is ConnState.Connected -> Status.Connected(state.peer, state.viaVpn)
                 is ConnState.Disconnected ->
                     instance?.paired()?.let { Status.Offline(it, state.reason) } ?: Status.NotPaired
                 is ConnState.Unpaired -> Status.NotPaired

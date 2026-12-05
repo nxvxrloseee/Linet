@@ -93,18 +93,21 @@ linet/
 `Notification`, `NotificationRemoved`, `NotificationAction`, `NotificationDismiss`,
 `Clipboard { text }`, `ClipboardImage { mime, data }`, `Handoff { url, title }`,
 `UnlockRequest`/`UnlockResponse`, `Battery { level, charging }`,
-`ScreenShare { enable }`/`ScreenShareResult`, `VncRequest { extend, width, height }`/`VncResult`/`VncStop`.
+`ScreenShare { enable }`/`ScreenShareResult`, `VncRequest { extend, width, height }`/`VncResult`/`VncStop`,
+`PeerAddrs { addrs, overlay_addrs }` — обновление физических LAN- и VPN/overlay-адресов сервера.
 
 Новые варианты добавляются в конец; незнакомый получатель превращает их в `Unknown`
 и соединение не рвёт. Новые поля — с `#[serde(default)]`.
 
 ### Сеть
 
+- **Разделение LAN и VPN (`tailscale*`, `wg*`):** сервер передаёт физические IPv4-адреса (`addrs`) и адреса оверлейных интерфейсов (`overlay_addrs`) раздельно в `Hello`/`PairAccept` и рассылает `Message::PeerAddrs` при смене интерфейсов. Сеансы поверх `tailscale*`/`wg*` (включая RFC 1918 WireGuard `10.x` и IPv6 ULA Tailscale `fd7a:115c:a1e0::/48`) никогда не помечают текущий публичный Wi-Fi как доверенный для mDNS и не блокируют `--autolock`.
+- **Роуминг и экономия батареи на Android:** `LinetService` отслеживает `TRANSPORT_WIFI`/`TRANSPORT_ETHERNET` и `TRANSPORT_VPN` (`removeCapability(NET_CAPABILITY_NOT_VPN)`). Без доступного транспорта `Client` паркуется без единого таймера и никогда не шлёт пакеты на `100.64.0.0/10` (RFC 6598 CGNAT оператора) при выключенном VPN. При дозвоне сокет перепривязывается, а LAN-адреса получают фору `150 мс` перед VPN. При потере сети мёртвый путь обнаруживается пингом за `3 с`; при появлении Wi-Fi во время VPN-сеанса клиент в фоне проверяет сохранённые LAN-адреса по закреплённому сертификату ноутбука и при отсутствии активных передач бесшовно переключается обратно на прямую локальную сеть.
 - **mDNS** `_linet._udp` — только в **доверенных сетях**: подключение NetworkManager
-  (Wi-Fi/Ethernet), через которое уже подключался телефон, запоминается само
+  (Wi-Fi/Ethernet), через которое уже подключался телефон по локальной сети, запоминается само
   (`trusted_networks.json`). В остальных сетях демон себя не объявляет.
-- Телефон помнит адреса сервера и пробует их параллельно; при неудаче — короткий
-  (15 с) поиск через NSD, когда появился Wi-Fi или включился экран.
+- Телефон помнит до 8 LAN- и 8 VPN-адресов сервера; при неудаче на Wi-Fi — короткий
+  (15 с) поиск через NSD, плюс ручной ввод IPv4 или имени хоста (MagicDNS) в карточке устройства.
 - **Точка доступа телефона:** телефон — шлюз, и демон, пока не подключён,
   шлёт на шлюз подписанную подсказку (UDP 47322, 82 байта:
   `"LNH1" ‖ порт ‖ время ‖ IPv4 ‖ Ed25519-подпись`). Телефон слушает её только на
