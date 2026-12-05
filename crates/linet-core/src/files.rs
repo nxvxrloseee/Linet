@@ -403,6 +403,16 @@ impl Transfers {
         update.state = TransferState::Failed(format!("{error:#}"));
         (self.progress)(update);
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_active(&self, active: bool) {
+        let mut results = self.results.lock().unwrap();
+        if active {
+            let (tx, _rx) = oneshot::channel();
+            results.insert((usize::MAX, u64::MAX), tx);
+        } else {
+            results.remove(&(usize::MAX, u64::MAX));
+        }
+    }
 }
 
 /// Резерв остаётся до завершения записи и освобождается также при отмене задачи.

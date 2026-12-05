@@ -83,8 +83,8 @@ async fn main() -> Result<()> {
             tokio::spawn(async move { runner.run(tx).await });
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    ClientEvent::Connected(peer) => {
-                        println!("подключено к {}", peer.name);
+                    ClientEvent::Connected { peer, via_vpn } => {
+                        println!("подключено к {}{}", peer.name, if via_vpn { " (VPN)" } else { "" });
                         if let Cmd::Vnc { extend, secs } = &args.cmd {
                             let session = client.session().unwrap();
                             let req = linet_core::Message::VncRequest { extend: *extend, width: 2704, height: 1216 };

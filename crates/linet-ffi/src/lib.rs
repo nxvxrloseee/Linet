@@ -228,7 +228,7 @@ impl LinetClient {
         rt.spawn(async move {
             while let Some(ev) = rx.recv().await {
                 let state = match ev {
-                    ClientEvent::Connected(peer) => ConnState::Connected { peer: (&peer).into() },
+                    ClientEvent::Connected { peer, .. } => ConnState::Connected { peer: (&peer).into() },
                     ClientEvent::Disconnected(reason) => ConnState::Disconnected { reason },
                     ClientEvent::Unpaired => ConnState::Unpaired,
                     ClientEvent::Message(env) => {
