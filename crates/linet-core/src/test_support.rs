@@ -31,7 +31,7 @@ impl TestLink {
         let server = transport::server_endpoint(&server_id, Arc::new(AllowClient), 0).unwrap();
         let client = transport::client_endpoint().unwrap();
         let addr = ([127, 0, 0, 1], server.local_addr().unwrap().port()).into();
-        let config = transport::client_config(&client_id, server_id.fingerprint()).unwrap();
+        let config = transport::client_config(&client_id, server_id.fingerprint(), false).unwrap();
         let (client_conn, server_conn) = tokio::join!(
             async {
                 client

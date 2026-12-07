@@ -28,6 +28,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -60,6 +61,11 @@ class LinetService : Service() {
     private val vpnCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = updateNetwork(lan = false, network = network, available = true)
         override fun onLost(network: Network) = updateNetwork(lan = false, network = network, available = false)
+    }
+
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = onTransportsChanged()
+        override fun onLost(network: Network) = onTransportsChanged()
     }
 
     private val screenOn = object : BroadcastReceiver() {
@@ -105,7 +111,11 @@ class LinetService : Service() {
             // уже принятого файла даже после удаления сопряжения.
             return
         }
+        ensureStarted()
+    }
 
+    private fun ensureStarted() {
+        if (callbacksRegistered) return
         connectivity = getSystemService(ConnectivityManager::class.java)
         discovery = Discovery(this)
         synchronized(netLock) {
@@ -132,6 +142,7 @@ class LinetService : Service() {
             .build()
         connectivity.registerNetworkCallback(lanReq, lanCallback)
         connectivity.registerNetworkCallback(vpnReq, vpnCallback)
+        connectivity.registerDefaultNetworkCallback(defaultCallback)
         ContextCompat.registerReceiver(
             this, screenOn, IntentFilter(Intent.ACTION_SCREEN_ON), ContextCompat.RECEIVER_NOT_EXPORTED,
         )
@@ -141,6 +152,10 @@ class LinetService : Service() {
         )
         callbacksRegistered = true
         onTransportsChanged()
+        scope.launch {
+            withContext(Dispatchers.IO) { ExternalProxy.restore(this@LinetService) }
+            onTransportsChanged()
+        }
 
         scope.launch {
             Linet.status.distinctUntilChanged { a, b ->
@@ -164,7 +179,8 @@ class LinetService : Service() {
     }
 
     private fun hasAnyTransport(): Boolean = synchronized(netLock) {
-        lanNetworks.isNotEmpty() || vpnNetworks.isNotEmpty()
+        lanNetworks.isNotEmpty() || vpnNetworks.isNotEmpty() ||
+            (ExternalProxy.state.value.enabled && connectivity.activeNetwork != null)
     }
 
     private fun onTransportsChanged() {
@@ -172,7 +188,7 @@ class LinetService : Service() {
             lanNetworks.isNotEmpty() to vpnNetworks.isNotEmpty()
         }
         val client = Linet.client(this)
-        client.networkChanged(lan, vpn)
+        client.networkChanged(lan, vpn, ExternalProxy.state.value.enabled && connectivity.activeNetwork != null)
         scope.launch {
             if (!lan) {
                 discovery?.stop()
@@ -201,6 +217,8 @@ class LinetService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        ensureStarted()
+        onTransportsChanged()
         if (intent?.action == ACTION_SEND_FILES) {
             // Каждый startForegroundService требует startForeground, даже если сервис уже запущен.
             ServiceCompat.startForeground(
@@ -236,6 +254,7 @@ class LinetService : Service() {
         if (callbacksRegistered) {
             connectivity.unregisterNetworkCallback(lanCallback)
             connectivity.unregisterNetworkCallback(vpnCallback)
+            connectivity.unregisterNetworkCallback(defaultCallback)
             unregisterReceiver(screenOn)
             unregisterReceiver(batteryReceiver)
         }
@@ -284,6 +303,27 @@ class LinetService : Service() {
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(context, Intent(context, LinetService::class.java))
+        }
+
+        /** Синхронизирует текущие транспорты Android с Rust-клиентом до запуска сервиса (например, при сопряжении). */
+        fun syncTransports(context: Context) {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            var lan = false
+            var vpn = false
+            @Suppress("DEPRECATION")
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) {
+                    lan = true
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpn = true
+                }
+            }
+            val externalProxy = ExternalProxy.state.value.enabled && cm.activeNetwork != null
+            Linet.client(context).networkChanged(lan, vpn, externalProxy)
         }
 
         /** URI передаются через clipData вместе с правом на чтение. */

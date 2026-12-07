@@ -68,7 +68,7 @@ async fn main() -> Result<()> {
             state => println!("передача {} ({}): {state:?}", u.name, if u.incoming { "приём" } else { "отправка" }),
         }),
     );
-    let client = Arc::new(Client::new(&args.dir, hello, transfers)?);
+    let client = Arc::new(Client::new(&args.dir, hello, transfers, None)?);
 
     match args.cmd {
         Cmd::Pair { uri } => {

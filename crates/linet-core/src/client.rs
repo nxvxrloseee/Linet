@@ -39,10 +39,11 @@ const IPV4_ONLY_ERR: &str =
 /// Код закрытия QUIC: сервер забыл это устройство.
 pub const CLOSE_UNPAIRED: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NetState {
     pub lan: bool,
     pub vpn: bool,
+    pub external_proxy: bool,
 }
 
 #[derive(Debug)]
@@ -60,6 +61,7 @@ pub struct Client {
     endpoint: Mutex<Option<Endpoint>>,
     session: Mutex<Option<Arc<Session>>>,
     session_via_vpn: AtomicBool,
+    session_external_proxy: AtomicBool,
     net_state: Mutex<Option<NetState>>,
     force_all: AtomicBool,
     net_seq: AtomicU64,
@@ -69,7 +71,7 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(data_dir: &Path, hello: Hello, transfers: Arc<Transfers>) -> Result<Self> {
+    pub fn new(data_dir: &Path, hello: Hello, transfers: Arc<Transfers>, net_state: Option<NetState>) -> Result<Self> {
         Ok(Self {
             identity: Identity::load_or_create(data_dir)?,
             store: Mutex::new(PeerStore::load(data_dir.join("peers.json"))?),
@@ -77,7 +79,8 @@ impl Client {
             endpoint: Mutex::new(None),
             session: Mutex::new(None),
             session_via_vpn: AtomicBool::new(false),
-            net_state: Mutex::new(None),
+            session_external_proxy: AtomicBool::new(false),
+            net_state: Mutex::new(net_state),
             force_all: AtomicBool::new(false),
             net_seq: AtomicU64::new(0),
             probe_lock: tokio::sync::Mutex::new(()),
@@ -108,7 +111,7 @@ impl Client {
         self.kick.notify_one();
     }
 
-    /// Ручное переподключение из UI: один раз пробует все сохранённые адреса независимо от флагов транспорта.
+    /// Ручное переподключение из UI: один раз пробует LAN-адреса независимо от обнаружения LAN; VPN требует активного транспорта.
     pub fn kick_manual(&self) {
         self.force_all.store(true, Ordering::Release);
         self.kick();
@@ -136,7 +139,7 @@ impl Client {
     pub async fn add_address_str(&self, raw: &str) -> Result<SocketAddr> {
         let addr = parse_or_resolve_v4(raw).await?;
         let to_overlay = crate::is_cgnat(addr.ip())
-            || matches!(*self.net_state.lock().unwrap(), Some(NetState { lan: false, vpn: true }));
+            || matches!(*self.net_state.lock().unwrap(), Some(NetState { lan: false, vpn: true, .. }));
         if let Some(peer) = self.paired() {
             self.store.lock().unwrap().update(&peer.fingerprint, |p| {
                 let s = addr.to_string();
@@ -154,9 +157,13 @@ impl Client {
         Ok(addr)
     }
 
-    /// Реакция на смену доступности Wi-Fi/Ethernet (`lan`) и системного VPN (`vpn`, например Tailscale/WG).
-    pub async fn on_network_changed(&self, lan: bool, vpn: bool) {
-        *self.net_state.lock().unwrap() = Some(NetState { lan, vpn });
+    pub fn set_net_state(&self, state: NetState) {
+        *self.net_state.lock().unwrap() = Some(state);
+    }
+
+    /// Реакция на смену доступности Wi-Fi/Ethernet (`lan`) и системного VPN (`vpn`) и явно разрешённого внешнего root-прокси (`external_proxy`).
+    pub async fn on_network_changed(&self, lan: bool, vpn: bool, external_proxy: bool) {
+        self.set_net_state(NetState { lan, vpn, external_proxy });
         let my_seq = self.net_seq.fetch_add(1, Ordering::AcqRel) + 1;
         tokio::time::sleep(NET_SETTLE).await;
         if self.net_seq.load(Ordering::Acquire) != my_seq {
@@ -166,18 +173,30 @@ impl Client {
         if self.net_seq.load(Ordering::Acquire) != my_seq {
             return;
         }
-        let NetState { lan, vpn } = self
+        let NetState { lan, vpn, external_proxy } = self
             .net_state
             .lock()
             .unwrap()
-            .unwrap_or(NetState { lan, vpn });
+            .unwrap_or(NetState { lan, vpn, external_proxy });
 
         let Some(session) = self.session() else {
             self.kick();
             return;
         };
-        if self.is_connected_via_vpn() && !vpn {
+        let remote_ip = session.connection().remote_address().ip();
+        if self.is_connected_via_vpn() && !overlay_session_allowed(remote_ip, vpn, external_proxy) {
             session.close("vpn disabled");
+            self.kick();
+            return;
+        }
+        if self.is_connected_via_vpn()
+            && !vpn
+            && external_proxy
+            && crate::is_cgnat(remote_ip)
+            && !self.session_external_proxy.load(Ordering::Acquire)
+            && !self.transfers.has_active()
+        {
+            session.close("enable proxy keepalive");
             self.kick();
             return;
         }
@@ -228,14 +247,13 @@ impl Client {
             }
         }
         let forced = self.force_all.swap(false, Ordering::AcqRel);
-        if !forced
-            && let Some(ns) = *self.net_state.lock().unwrap()
-        {
-            if !ns.lan && crate::hint::tether_addrs().is_empty() {
+        if let Some(ns) = *self.net_state.lock().unwrap() {
+            if !forced && !ns.lan && crate::hint::tether_addrs().is_empty() {
                 lan.clear();
             }
             if !ns.vpn {
-                overlay.clear();
+                // Root mode is guarded only for the Tailscale CGNAT range.
+                overlay.retain(|a| ns.external_proxy && crate::is_cgnat(a.ip()));
             }
         }
         (lan, overlay)
@@ -243,7 +261,7 @@ impl Client {
 
     async fn probe_lan_reachable(&self, fp: Fingerprint, addrs: &[SocketAddr]) -> bool {
         let Ok(endpoint) = transport::client_endpoint() else { return false };
-        let Ok(config) = transport::client_config(&self.identity, fp) else { return false };
+        let Ok(config) = transport::client_config(&self.identity, fp, false) else { return false };
         let mut attempts = tokio::task::JoinSet::new();
         for &addr in addrs {
             let (ep, cfg) = (endpoint.clone(), config.clone());
@@ -296,22 +314,32 @@ impl Client {
         fp: Fingerprint,
         lan: &[SocketAddr],
         overlay: &[SocketAddr],
-    ) -> Result<(Connection, SocketAddr, bool)> {
+    ) -> Result<(Connection, SocketAddr, bool, bool)> {
         let endpoint = self.endpoint()?;
         if self.session().is_none()
             && let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         {
             let _ = endpoint.rebind(sock);
         }
-        let config = transport::client_config(&self.identity, fp)?;
+        let use_proxy_profile = self
+            .net_state
+            .lock()
+            .unwrap()
+            .is_some_and(|ns| ns.external_proxy && !ns.vpn);
+        let lan_config = transport::client_config(&self.identity, fp, false)?;
+        let overlay_config = if use_proxy_profile {
+            transport::client_config(&self.identity, fp, true)?
+        } else {
+            lan_config.clone()
+        };
         let mut attempts = tokio::task::JoinSet::new();
         let ov_delay = if lan.is_empty() { Duration::ZERO } else { OVERLAY_STAGGER };
-        for (&addr, via_vpn, delay) in lan
+        for (&addr, via_vpn, proxy_profile, delay, config) in lan
             .iter()
-            .map(|a| (a, false, Duration::ZERO))
-            .chain(overlay.iter().map(|a| (a, true, ov_delay)))
+            .map(|a| (a, false, false, Duration::ZERO, lan_config.clone()))
+            .chain(overlay.iter().map(|a| (a, true, use_proxy_profile, ov_delay, overlay_config.clone())))
         {
-            let (endpoint, config) = (endpoint.clone(), config.clone());
+            let endpoint = endpoint.clone();
             attempts.spawn(async move {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -321,7 +349,7 @@ impl Client {
                     anyhow::Ok(connecting.await?)
                 };
                 match tokio::time::timeout(DIAL_TIMEOUT, attempt).await {
-                    Ok(Ok(conn)) => Ok((conn, addr, via_vpn || crate::is_cgnat(addr.ip()))),
+                    Ok(Ok(conn)) => Ok((conn, addr, via_vpn || crate::is_cgnat(addr.ip()), proxy_profile)),
                     Ok(Err(e)) => Err(e.context(format!("{addr}"))),
                     Err(_) => Err(anyhow!("{addr}: таймаут")),
                 }
@@ -350,7 +378,13 @@ impl Client {
                 lan.push(a);
             }
         }
-        let (conn, addr, via_vpn) = self.dial_sets(invite.fingerprint, &lan, &overlay).await?;
+        if let Some(ns) = *self.net_state.lock().unwrap() && !ns.vpn {
+            overlay.retain(|a| ns.external_proxy && crate::is_cgnat(a.ip()));
+        }
+        if lan.is_empty() && overlay.is_empty() {
+            bail!("для подключения по Tailscale/VPN включи VPN или режим «Tailscale через root-прокси»");
+        }
+        let (conn, addr, via_vpn, _) = self.dial_sets(invite.fingerprint, &lan, &overlay).await?;
         let (mut tx, mut rx) = conn.open_bi().await?;
         let proof = pairing::proof(&invite.secret, &invite.fingerprint, &self.identity.fingerprint());
         let request = Message::PairRequest { hello: self.hello.clone(), proof: ByteBuf::from(proof) };
@@ -447,7 +481,8 @@ impl Client {
         lan: &[SocketAddr],
         overlay: &[SocketAddr],
     ) -> Result<(Arc<Session>, mpsc::Receiver<Inbound>, SocketAddr, bool)> {
-        let (conn, addr, via_vpn) = self.dial_sets(peer.fingerprint, lan, overlay).await?;
+        let (conn, addr, via_vpn, external_proxy) = self.dial_sets(peer.fingerprint, lan, overlay).await?;
+        self.session_external_proxy.store(external_proxy, Ordering::Release);
         let (mut tx, mut rx) = conn.open_bi().await?;
         let hello = Envelope { id: 0, reply_to: None, body: Message::Hello(self.hello.clone()) };
         frame::write(&mut tx, &hello).await?;
@@ -557,6 +592,10 @@ impl Client {
     }
 }
 
+fn overlay_session_allowed(remote: IpAddr, vpn: bool, external_proxy: bool) -> bool {
+    vpn || (external_proxy && crate::is_cgnat(remote))
+}
+
 fn promote(addrs: &mut Vec<String>, addr: SocketAddr) {
     let s = addr.to_string();
     addrs.retain(|a| a != &s);
@@ -663,7 +702,7 @@ mod tests {
         let client = Client::new(dir.path(), Hello {
             name: "phone".into(), kind: DeviceKind::Phone, proto: crate::PROTO_VERSION, caps: vec![],
             addrs: vec![], overlay_addrs: vec![],
-        }, transfers).unwrap();
+        }, transfers, None).unwrap();
         *client.session.lock().unwrap() = Some(link.sender.clone());
         let receiver = link.receiver.clone();
         let mut events = link.receiver_events.take().unwrap();
@@ -701,7 +740,7 @@ mod tests {
         let client = Client::new(dir.path(), Hello {
             name: "phone".into(), kind: DeviceKind::Phone, proto: crate::PROTO_VERSION, caps: vec![],
             addrs: vec![], overlay_addrs: vec![],
-        }, transfers).unwrap();
+        }, transfers, None).unwrap();
         let path = dir.path().join("send.bin");
         std::fs::write(&path, b"data").unwrap();
         assert!(client.send_file(std::fs::File::open(path).unwrap(), "send.bin", 4, "application/octet-stream", None).await.is_err());
@@ -775,7 +814,7 @@ mod tests {
     async fn eligible_addrs_parks_without_timers_when_offline_and_blocks_cgnat_without_vpn() {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
-        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers).unwrap());
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers, None).unwrap());
         let server_id = Identity::generate().unwrap();
         let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let probe_addr = probe_sock.local_addr().unwrap();
@@ -792,7 +831,7 @@ mod tests {
         };
         client.store.lock().unwrap().upsert(peer.clone()).unwrap();
 
-        client.on_network_changed(false, false).await;
+        client.on_network_changed(false, false, false).await;
         if crate::hint::tether_addrs().is_empty() {
             assert_eq!(client.eligible_addrs(&peer), (vec![], vec![]));
 
@@ -810,25 +849,103 @@ mod tests {
         }
 
         // LAN available, VPN OFF: CGNAT in `addrs` and `overlay_addrs` must both stay blocked.
-        client.on_network_changed(true, false).await;
+        client.on_network_changed(true, false, false).await;
         assert_eq!(client.eligible_addrs(&peer), (vec![probe_addr], vec![]));
 
-        // Manual kick enables a single forced attempt across both buckets, then resets.
+        // Manual retries must never bypass the VPN gate for overlay addresses.
         client.kick_manual();
         let (forced_lan, forced_overlay) = client.eligible_addrs(&peer);
         assert_eq!(forced_lan, vec![probe_addr]);
-        assert_eq!(
-            forced_overlay,
-            vec!["100.90.0.5:47321".parse().unwrap(), "100.101.102.103:47321".parse().unwrap()]
-        );
+        assert!(forced_overlay.is_empty(), "manual retries must not dial overlay addresses without VPN");
         assert_eq!(client.eligible_addrs(&peer), (vec![probe_addr], vec![]));
+
+        client.on_network_changed(false, false, false).await;
+        client.kick_manual();
+        assert_eq!(client.eligible_addrs(&peer), (vec![probe_addr], vec![]));
+        client.add_address_str("100.90.0.5:47321").await.unwrap();
+        assert!(client.eligible_addrs(&peer).1.is_empty());
+
+        client.on_network_changed(false, true, false).await;
+        assert_eq!(client.eligible_addrs(&peer).1.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn external_proxy_requires_explicit_opt_in_and_revokes_overlay_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
+        let client = Client::new(dir.path(), test_hello("phone"), transfers, Some(NetState::default())).unwrap();
+        let peer = PeerRecord {
+            fingerprint: Fingerprint([7; 32]), name: "pc".into(),
+            kind: DeviceKind::Laptop,
+            addrs: vec!["100.90.0.5:47321".into()],
+            overlay_addrs: vec!["10.8.0.1:47321".into()],
+            paired_at: 1, cert: None, caps: vec![],
+        };
+        assert!(client.eligible_addrs(&peer).1.is_empty());
+        client.on_network_changed(false, false, false).await;
+        client.kick_manual();
+        assert!(client.eligible_addrs(&peer).1.is_empty());
+        client.on_network_changed(false, false, true).await;
+        assert_eq!(client.eligible_addrs(&peer).1, vec!["100.90.0.5:47321".parse::<SocketAddr>().unwrap()]);
+        client.on_network_changed(false, false, false).await;
+        client.kick_manual();
+        assert!(client.eligible_addrs(&peer).1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_proxy_closes_overlay_session_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers, Some(NetState::default())).unwrap());
+        let server_id = Identity::generate().unwrap();
+        let (endpoint, addr, _sessions) = spawn_mock_server(&server_id, Duration::ZERO, Duration::ZERO);
+        client.store.lock().unwrap().upsert(PeerRecord {
+            fingerprint: server_id.fingerprint(), name: "laptop".into(), kind: DeviceKind::Laptop,
+            addrs: vec![], overlay_addrs: vec![addr.to_string()], paired_at: 1, cert: None, caps: vec![],
+        }).unwrap();
+        client.on_network_changed(false, true, true).await;
+        let (tx, mut rx) = mpsc::channel(16);
+        let runner = client.clone();
+        let task = tokio::spawn(async move { runner.run(tx).await });
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, ClientEvent::Connected { via_vpn: true, .. }));
+        let session = client.session().unwrap();
+        session.ping().await.unwrap();
+        // Non-CGNAT overlay (e.g. RFC 1918 WireGuard or loopback) is not covered by external_proxy
+        // once system VPN turns off, so the session must close immediately.
+        client.on_network_changed(false, false, true).await;
+        assert!(session.connection().close_reason().is_some());
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, ClientEvent::Disconnected(_)));
+        assert!(client.eligible_addrs(&client.paired().unwrap()).1.is_empty());
+        task.abort();
+        endpoint.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn external_proxy_sends_keepalive_while_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
+        let client = Client::new(dir.path(), test_hello("phone"), transfers,
+            Some(NetState { external_proxy: true, ..NetState::default() })).unwrap();
+        let server_id = Identity::generate().unwrap();
+        let (endpoint, addr, _sessions) = spawn_mock_server(&server_id, Duration::ZERO, Duration::ZERO);
+        let (conn, _, _, profile) = client.dial_sets(server_id.fingerprint(), &[], &[addr]).await.unwrap();
+        assert!(profile);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = conn.stats().udp_tx.datagrams;
+        tokio::time::sleep(transport::PROXY_KEEPALIVE + Duration::from_secs(2)).await;
+        assert!(conn.close_reason().is_none());
+        assert!(conn.stats().udp_tx.datagrams > before, "proxy mapping needs outbound keepalive");
+        conn.close(0u32.into(), b"done");
+        endpoint.close(0u32.into(), b"done");
     }
 
     #[tokio::test]
     async fn lan_headstart_prefers_lan_over_overlay_and_learns_peer_addrs() {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
-        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers).unwrap());
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers, None).unwrap());
         let server_id = Identity::generate().unwrap();
 
         let (lan_ep, lan_addr, mut lan_sessions) =
@@ -882,7 +999,7 @@ mod tests {
     async fn return_to_lan_switches_from_vpn_when_lan_answers_and_stays_on_foreign_wifi() {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
-        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers).unwrap());
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers, None).unwrap());
         let server_id = Identity::generate().unwrap();
 
         // Blackhole UDP socket simulates coffee-shop Wi-Fi where home LAN IP does not answer.
@@ -902,7 +1019,7 @@ mod tests {
             caps: vec![],
         }).unwrap();
 
-        client.on_network_changed(false, true).await;
+        client.on_network_changed(false, true, false).await;
         let (tx, mut rx) = mpsc::channel(16);
         let runner = client.clone();
         let run_task = tokio::spawn(async move { runner.run(tx).await });
@@ -912,7 +1029,7 @@ mod tests {
         let vpn_session = client.session().unwrap();
 
         // Foreign Wi-Fi appears: LAN probe fails, existing VPN session must stay untouched.
-        client.on_network_changed(true, true).await;
+        client.on_network_changed(true, true, false).await;
         assert!(vpn_session.connection().close_reason().is_none());
         assert!(client.is_connected_via_vpn());
 
@@ -923,7 +1040,7 @@ mod tests {
             p.addrs = vec![lan_addr.to_string()];
         }).unwrap();
 
-        client.on_network_changed(true, true).await;
+        client.on_network_changed(true, true, false).await;
         let mut saw_lan = false;
         for _ in 0..4 {
             let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
@@ -944,7 +1061,7 @@ mod tests {
     async fn return_to_lan_aborts_switch_when_transfer_becomes_active() {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
-        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers.clone()).unwrap());
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers.clone(), None).unwrap());
         let server_id = Identity::generate().unwrap();
 
         let (ov_ep, ov_addr, _ov_sessions) =
@@ -964,7 +1081,7 @@ mod tests {
             caps: vec![],
         }).unwrap();
 
-        client.on_network_changed(false, true).await;
+        client.on_network_changed(false, true, false).await;
         let (tx, mut rx) = mpsc::channel(16);
         let runner = client.clone();
         let run_task = tokio::spawn(async move { runner.run(tx).await });
@@ -974,7 +1091,7 @@ mod tests {
         let vpn_session = client.session().unwrap();
 
         let c = client.clone();
-        let probe_fut = tokio::spawn(async move { c.on_network_changed(true, true).await });
+        let probe_fut = tokio::spawn(async move { c.on_network_changed(true, true, false).await });
         // Wait past 200ms NET_SETTLE so the LAN probe is already in-flight, then mark transfer active.
         tokio::time::sleep(Duration::from_millis(260)).await;
         transfers.set_test_active(true);
@@ -992,7 +1109,7 @@ mod tests {
     async fn add_address_str_parses_ipv4_and_rejects_ipv6_and_empty() {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
-        let client = Client::new(dir.path(), test_hello("phone"), transfers).unwrap();
+        let client = Client::new(dir.path(), test_hello("phone"), transfers, None).unwrap();
         let server_id = Identity::generate().unwrap();
         client.store.lock().unwrap().upsert(PeerRecord {
             fingerprint: server_id.fingerprint(),
@@ -1022,5 +1139,78 @@ mod tests {
         }
         assert_eq!(client.paired().unwrap().addrs, vec!["192.168.1.7:48000"]);
         assert_eq!(client.paired().unwrap().overlay_addrs, vec!["100.101.102.103:47321"]);
+    }
+
+    #[tokio::test]
+    async fn lan_connection_does_not_use_proxy_keepalive_even_when_external_proxy_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
+        let client = Arc::new(Client::new(
+            dir.path(),
+            test_hello("phone"),
+            transfers,
+            Some(NetState { lan: true, vpn: false, external_proxy: true }),
+        ).unwrap());
+        let server_id = Identity::generate().unwrap();
+        let (lan_ep, lan_addr, _sessions) = spawn_mock_server(&server_id, Duration::ZERO, Duration::ZERO);
+
+        let (conn, _, via_vpn, used_proxy_profile) =
+            client.dial_sets(server_id.fingerprint(), &[lan_addr], &[]).await.unwrap();
+        assert!(!via_vpn);
+        assert!(!used_proxy_profile, "LAN session must keep low-power profile without 15s keepalive");
+        conn.close(0u32.into(), b"done");
+
+        client.store.lock().unwrap().upsert(PeerRecord {
+            fingerprint: server_id.fingerprint(),
+            name: "laptop".into(),
+            kind: DeviceKind::Laptop,
+            addrs: vec![lan_addr.to_string()],
+            overlay_addrs: vec![],
+            paired_at: 1,
+            cert: None,
+            caps: vec![],
+        }).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let runner = client.clone();
+        let run_task = tokio::spawn(async move { runner.run(tx).await });
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, ClientEvent::Connected { via_vpn: false, .. }));
+        let lan_session = client.session().unwrap();
+
+        // Enabling or re-notifying external_proxy must NOT close an active LAN session.
+        client.on_network_changed(true, false, true).await;
+        assert!(lan_session.connection().close_reason().is_none(), "LAN session must not be dropped for proxy keepalive");
+
+        run_task.abort();
+        lan_ep.close(0u32.into(), b"done");
+    }
+
+    #[test]
+    fn overlay_session_allowed_scopes_external_proxy_to_cgnat() {
+        let wg_ip: IpAddr = "10.8.0.1".parse().unwrap();
+        let ts_ip: IpAddr = "100.101.102.103".parse().unwrap();
+        assert!(overlay_session_allowed(wg_ip, true, false));
+        assert!(!overlay_session_allowed(wg_ip, false, true));
+        assert!(!overlay_session_allowed(wg_ip, false, false));
+        assert!(overlay_session_allowed(ts_ip, false, true));
+        assert!(!overlay_session_allowed(ts_ip, false, false));
+    }
+
+    #[tokio::test]
+    async fn pair_blocks_cgnat_overlay_when_vpn_and_external_proxy_are_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
+        let client = Client::new(dir.path(), test_hello("phone"), transfers, Some(NetState::default())).unwrap();
+        let invite = Invite::new(
+            Fingerprint([9; 32]),
+            vec!["100.101.102.103:47321".parse().unwrap()],
+        ).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(1), client.pair(&invite))
+            .await
+            .expect("pair must fail immediately without dialing CGNAT")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VPN") || err.contains("Tailscale"), "unexpected error: {err}");
     }
 }

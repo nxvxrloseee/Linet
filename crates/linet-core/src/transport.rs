@@ -1,9 +1,10 @@
 //! Настройки QUIC с упором на экономию батареи телефона.
 //!
-//! Телефон всегда клиент и сам keepalive не шлёт: в глубоком сне его таймеры
+//! Обычно телефон сам keepalive не шлёт: в глубоком сне его таймеры
 //! всё равно не срабатывают, а будить CPU ради пинга дорого. Keepalive шлёт
 //! ноутбук — редкие входящие пакеты Wi-Fi-модуль принимает почти бесплатно.
 //! Idle-таймаут длинный, чтобы соединение переживало сон телефона.
+//! Исключение — внешний root-прокси: его UDP-ассоциация требует короткого keepalive.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use crate::tls::{self, ClientPolicy, PinnedClientVerifier, PinnedServerVerifier}
 
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const SERVER_KEEPALIVE: Duration = Duration::from_secs(10 * 60);
+pub const PROXY_KEEPALIVE: Duration = Duration::from_secs(15);
 
 fn transport(keepalive: Option<Duration>) -> TransportConfig {
     let mut t = TransportConfig::default();
@@ -50,7 +52,7 @@ pub fn client_endpoint() -> Result<Endpoint> {
 }
 
 /// Конфигурация клиента, которая доверяет только серверу с отпечатком `expected`.
-pub fn client_config(identity: &Identity, expected: Fingerprint) -> Result<quinn::ClientConfig> {
+pub fn client_config(identity: &Identity, expected: Fingerprint, external_proxy: bool) -> Result<quinn::ClientConfig> {
     let mut crypto = rustls::ClientConfig::builder_with_provider(tls::provider())
         .with_protocol_versions(TLS13)?
         .dangerous()
@@ -59,6 +61,10 @@ pub fn client_config(identity: &Identity, expected: Fingerprint) -> Result<quinn
     crypto.alpn_protocols = vec![crate::ALPN.to_vec()];
 
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto)?));
-    client.transport_config(Arc::new(transport(None)));
+    let mut settings = transport(external_proxy.then_some(PROXY_KEEPALIVE));
+    if external_proxy {
+        settings.max_idle_timeout(Some(Duration::from_secs(45).try_into()?));
+    }
+    client.transport_config(Arc::new(settings));
     Ok(client)
 }

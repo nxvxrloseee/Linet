@@ -10,6 +10,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -58,7 +60,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (Linet.client(this).paired() != null) LinetService.start(this)
+        if (Linet.client(this).paired() != null) {
+            LinetService.start(this)
+        } else {
+            Thread {
+                ExternalProxy.restore(this)
+                LinetService.syncTransports(this)
+            }.start()
+        }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -152,7 +161,10 @@ private fun PairCard() {
         busy = true
         error = null
         scope.launch {
-            io { Linet.client(context).pair(value.trim()) }
+            io {
+                LinetService.syncTransports(context)
+                Linet.client(context).pair(value.trim())
+            }
                 .onSuccess { LinetService.start(context) }
                 .onFailure { error = it.message }
             busy = false
@@ -180,9 +192,43 @@ private fun PairCard() {
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedButton(enabled = !busy && uri.isNotBlank(), onClick = { pair(uri) }) { Text("Сопрячь") }
+            ExternalProxyToggle { LinetService.syncTransports(context) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
+}
+
+@Composable
+private fun ExternalProxyToggle(onChanged: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val proxyState by ExternalProxy.state.collectAsStateWithLifecycle()
+    Row(
+        modifier = Modifier.fillMaxWidth().toggleable(
+            value = proxyState.enabled,
+            enabled = !proxyState.busy,
+            role = Role.Switch,
+            onValueChange = {
+                scope.launch {
+                    io { ExternalProxy.setEnabled(context, it) }
+                    onChanged()
+                }
+            },
+        ).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Tailscale через root-прокси")
+            Text(
+                if (proxyState.busy) "Проверяю защиту маршрута…" else
+                    "Для StealthSurf без VPN/TUN. Linet запросит root только для установки " +
+                        "защиты от прямой отправки в мобильную сеть.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Switch(checked = proxyState.enabled, onCheckedChange = null, enabled = !proxyState.busy)
+    }
+    proxyState.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 }
 
 @Composable
@@ -259,6 +305,7 @@ private fun PeerCard(name: String, connected: Boolean, viaVpn: Boolean = false, 
                     },
                 ) { Text(if (savingAddr) "Проверка…" else "Сохранить") }
             }
+            ExternalProxyToggle { LinetService.start(context) }
             info?.let { Text(it) }
         }
     }

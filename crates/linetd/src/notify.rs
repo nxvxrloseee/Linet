@@ -220,7 +220,8 @@ impl Notifier {
 pub async fn prompt(title: &str) -> Option<String> {
     use tokio::process::Command;
     let attempts: [(&str, Vec<String>); 5] = [
-        ("fuzzel", vec!["--dmenu".into(), format!("--prompt-only={title} ")]),
+        // The notification panel closing may briefly take keyboard focus from the reply dialog.
+        ("fuzzel", vec!["--dmenu".into(), "--no-exit-on-keyboard-focus-loss".into(), format!("--prompt-only={title} ")]),
         ("rofi", vec!["-dmenu".into(), "-p".into(), title.into(), "-l".into(), "0".into()]),
         ("wofi", vec!["--dmenu".into(), "--prompt".into(), title.into()]),
         ("zenity", vec!["--entry".into(), "--title=Linet".into(), format!("--text={title}")]),

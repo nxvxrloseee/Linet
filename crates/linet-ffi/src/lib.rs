@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
 
-use linet_core::client::{Client, ClientEvent};
+use linet_core::client::{Client, ClientEvent, NetState};
 use linet_core::files::{TransferState, TransferUpdate, Transfers};
 use linet_core::pairing::Invite;
 use linet_core::{DeviceKind, Hello, Message, Notification, NotificationButton, PeerRecord};
@@ -220,7 +220,7 @@ impl LinetClient {
         let progress = listener.clone();
         // Файл сначала ложится в приватный каталог, потом копируется в «Загрузки»: нужен двойной запас места.
         let transfers = Transfers::new(PathBuf::from(inbox_dir), 4 << 30, Arc::new(move |u| progress.on_transfer(u.into())));
-        let client = Arc::new(Client::new(&PathBuf::from(data_dir), hello, transfers)?);
+        let client = Arc::new(Client::new(&PathBuf::from(data_dir), hello, transfers, Some(NetState::default()))?);
 
         let (tx, mut rx) = mpsc::channel(16);
         let runner = client.clone();
@@ -281,16 +281,21 @@ impl LinetClient {
         Ok(self.client.unpair()?)
     }
 
-    /// Ручное переподключение (кнопка в UI, отправка файла): один раз пробует все сохранённые адреса.
+    /// Ручное переподключение (кнопка в UI, отправка файла): один раз пробует LAN-адреса; VPN-адреса требуют VPN или защищённого внешнего прокси.
     pub fn kick(&self) {
         self.client.kick_manual();
     }
 
-    /// Сообщить об изменении доступности Wi-Fi/Ethernet (`lan_available`) и VPN (`vpn_available`).
-    pub fn network_changed(&self, lan_available: bool, vpn_available: bool) {
+    /// Сообщить об изменении доступности Wi-Fi/Ethernet (`lan_available`) и VPN (`vpn_available`); `external_proxy` разрешает CGNAT через защищённый root-прокси.
+    pub fn network_changed(&self, lan_available: bool, vpn_available: bool, external_proxy: bool) {
+        self.client.set_net_state(NetState {
+            lan: lan_available,
+            vpn: vpn_available,
+            external_proxy,
+        });
         let client = self.client.clone();
         self.rt.spawn(async move {
-            client.on_network_changed(lan_available, vpn_available).await;
+            client.on_network_changed(lan_available, vpn_available, external_proxy).await;
         });
     }
 
