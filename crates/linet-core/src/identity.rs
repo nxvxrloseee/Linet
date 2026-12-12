@@ -124,9 +124,9 @@ impl Identity {
     /// Ключ для stateless reset в QUIC, детерминированный от ключа устройства.
     /// Благодаря ему после перезапуска демона телефон сразу узнаёт, что старое
     /// соединение мертво, а не ждёт idle-таймаута.
-    pub fn reset_key(&self) -> ring::hmac::Key {
-        let salt = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"linet-quic-reset-v1");
-        let derived = ring::hmac::sign(&salt, &self.key_pkcs8);
-        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, derived.as_ref())
+    pub fn reset_key(&self) -> aws_lc_rs::hmac::Key {
+        let salt = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"linet-quic-reset-v1");
+        let derived = aws_lc_rs::hmac::sign(&salt, &self.key_pkcs8);
+        aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, derived.as_ref())
     }
 }

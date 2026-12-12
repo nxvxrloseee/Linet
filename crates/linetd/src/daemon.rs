@@ -303,12 +303,11 @@ impl Daemon {
 
     /// Открывает окно сопряжения и возвращает URI для QR-кода.
     pub fn start_pairing(&self) -> Result<String> {
-        let (mut addrs, overlay) = local_interface_addrs(self.port);
-        addrs.extend(overlay);
-        if addrs.is_empty() {
+        let (addrs, overlay) = local_interface_addrs(self.port);
+        if addrs.is_empty() && overlay.is_empty() {
             bail!("нет сетевых адресов: ноутбук не подключён к сети?");
         }
-        let invite = Invite::new(self.identity.fingerprint(), addrs)?;
+        let invite = Invite::new(self.identity.fingerprint(), addrs, overlay)?;
         let uri = invite.to_uri();
         *self.pairing.lock().unwrap() = Some(PairingWindow { invite, expires: Instant::now() + PAIRING_WINDOW });
         tracing::info!("окно сопряжения открыто на {PAIRING_WINDOW:?}");
@@ -568,7 +567,7 @@ impl Daemon {
         if let Some(old) = self.sessions.lock().unwrap().insert(fp, session.clone()) {
             old.close("replaced");
         }
-        tracing::info!(name = %session.hello().name, %remote, "подключено");
+        tracing::info!(name = %session.hello().name, %remote, kx = ?linet_core::tls::KEY_EXCHANGE.name(), "подключено");
         self.stats.connected();
         self.notify_changed();
         if let Some(tray) = self.tray.get() {

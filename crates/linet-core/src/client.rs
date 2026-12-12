@@ -157,14 +157,19 @@ impl Client {
         Ok(addr)
     }
 
-    pub fn set_net_state(&self, state: NetState) {
-        *self.net_state.lock().unwrap() = Some(state);
+    /// Publish synchronously so pairing sees the new policy even before Tokio polls the task.
+    pub fn on_network_changed(
+        self: &Arc<Self>, lan: bool, vpn: bool, external_proxy: bool,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let my_seq = {
+            let mut state = self.net_state.lock().unwrap();
+            *state = Some(NetState { lan, vpn, external_proxy });
+            self.net_seq.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        self.clone().react_to_network(my_seq)
     }
 
-    /// Реакция на смену доступности Wi-Fi/Ethernet (`lan`) и системного VPN (`vpn`) и явно разрешённого внешнего root-прокси (`external_proxy`).
-    pub async fn on_network_changed(&self, lan: bool, vpn: bool, external_proxy: bool) {
-        self.set_net_state(NetState { lan, vpn, external_proxy });
-        let my_seq = self.net_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    async fn react_to_network(self: Arc<Self>, my_seq: u64) {
         tokio::time::sleep(NET_SETTLE).await;
         if self.net_seq.load(Ordering::Acquire) != my_seq {
             return;
@@ -177,7 +182,7 @@ impl Client {
             .net_state
             .lock()
             .unwrap()
-            .unwrap_or(NetState { lan, vpn, external_proxy });
+            .expect("network state published before scheduling");
 
         let Some(session) = self.session() else {
             self.kick();
@@ -370,8 +375,11 @@ impl Client {
 
     pub async fn pair(&self, invite: &Invite) -> Result<PeerRecord> {
         let mut lan = Vec::new();
-        let mut overlay = Vec::new();
+        let mut overlay = invite.overlay_addrs.clone();
         for &a in &invite.addrs {
+            if overlay.contains(&a) {
+                continue;
+            }
             if crate::is_cgnat(a.ip()) {
                 overlay.push(a);
             } else {
@@ -873,7 +881,7 @@ mod tests {
     async fn external_proxy_requires_explicit_opt_in_and_revokes_overlay_access() {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
-        let client = Client::new(dir.path(), test_hello("phone"), transfers, Some(NetState::default())).unwrap();
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers, Some(NetState::default())).unwrap());
         let peer = PeerRecord {
             fingerprint: Fingerprint([7; 32]), name: "pc".into(),
             kind: DeviceKind::Laptop,
@@ -1201,10 +1209,11 @@ mod tests {
     async fn pair_blocks_cgnat_overlay_when_vpn_and_external_proxy_are_off() {
         let dir = tempfile::tempdir().unwrap();
         let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
-        let client = Client::new(dir.path(), test_hello("phone"), transfers, Some(NetState::default())).unwrap();
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers, Some(NetState::default())).unwrap());
         let invite = Invite::new(
             Fingerprint([9; 32]),
             vec!["100.101.102.103:47321".parse().unwrap()],
+            vec![],
         ).unwrap();
         let err = tokio::time::timeout(Duration::from_secs(1), client.pair(&invite))
             .await
@@ -1212,5 +1221,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("VPN") || err.contains("Tailscale"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn stale_network_task_cannot_reenable_wireguard_for_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers = Transfers::new(dir.path().join("inbox"), 1024, Arc::new(|_| {}));
+        let client = Arc::new(Client::new(dir.path(), test_hello("phone"), transfers, None).unwrap());
+        let stale = client.on_network_changed(false, true, false);
+        let latest = client.on_network_changed(true, false, true);
+        let wg = "10.8.0.1:47321".parse().unwrap();
+        let invite = Invite::new(Fingerprint([9; 32]), vec![], vec![wg]).unwrap();
+        let invite = Invite::parse(&invite.to_uri()).unwrap();
+        for task in [latest, stale] {
+            assert!(client.pair(&invite).await.unwrap_err().to_string().contains("VPN"));
+            task.await;
+        }
+        assert!(!client.net_state.lock().unwrap().unwrap().vpn);
     }
 }

@@ -12,6 +12,7 @@ quinn.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 ring.workspace = true
+aws-lc-rs = "1"
 serde.workspace = true
 serde_json.workspace = true
 serde_bytes.workspace = true

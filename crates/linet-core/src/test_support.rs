@@ -121,3 +121,36 @@ impl Drop for TestLink {
         }
     }
 }
+
+#[tokio::test]
+async fn hybrid_only_rejects_classical_quic_client() {
+    use crate::tls::{PinnedServerVerifier, provider};
+    use quinn::crypto::rustls::QuicClientConfig;
+    use rustls::crypto::aws_lc_rs::kx_group::X25519;
+
+    let groups = &provider().kx_groups;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let server = transport::server_endpoint(&server_id, Arc::new(AllowClient), 0).unwrap();
+    let client = transport::client_endpoint().unwrap();
+    let addr = ([127, 0, 0, 1], server.local_addr().unwrap().port()).into();
+    let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+    classical.kx_groups = vec![X25519];
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(classical))
+        .with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier::new(server_id.fingerprint())))
+        .with_client_auth_cert(vec![client_id.cert()], client_id.key()).unwrap();
+    tls.alpn_protocols = vec![crate::ALPN.to_vec()];
+    let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let attempt = client.connect_with(config, addr, crate::SERVER_NAME).unwrap();
+    let (outbound, inbound) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(attempt, async { server.accept().await.unwrap().await })
+    }).await.unwrap();
+    assert!(outbound.is_err());
+    let reason = inbound.unwrap_err().to_string();
+    assert!(reason.contains("NoKxGroupsInCommon"), "{reason}");
+}

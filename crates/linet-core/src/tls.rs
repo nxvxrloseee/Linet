@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+pub use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768 as KEY_EXCHANGE;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -11,11 +12,14 @@ use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 use crate::identity::Fingerprint;
 
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Both endpoints require the hybrid group, including during pairing.
+    provider.kx_groups = vec![KEY_EXCHANGE];
+    Arc::new(provider)
 }
 
 fn algorithms() -> WebPkiSupportedAlgorithms {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms
+    rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
 }
 
 /// Решение, пускать ли клиента с данным отпечатком.

@@ -131,7 +131,7 @@ private fun Screen() {
         when (val s = status) {
             Status.NotPaired -> PairCard()
             is Status.Offline -> PeerCard(s.peer.name, connected = false, viaVpn = false, detail = s.reason)
-            is Status.Connected -> PeerCard(s.peer.name, connected = true, viaVpn = s.viaVpn, detail = null)
+            is Status.Connected -> PeerCard(s.peer.name, connected = true, viaVpn = s.viaVpn, detail = "TLS 1.3 · ${s.keyExchange}")
         }
         UpdateCard()
         if (status !is Status.NotPaired) NotificationsCard()
@@ -247,7 +247,7 @@ private fun PeerCard(name: String, connected: Boolean, viaVpn: Boolean = false, 
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium)
             Text(peerStatusLabel(connected, viaVpn))
-            if (!connected && detail != null) {
+            if (detail != null) {
                 Text(detail, style = MaterialTheme.typography.bodySmall)
             }
             FlowRow(
